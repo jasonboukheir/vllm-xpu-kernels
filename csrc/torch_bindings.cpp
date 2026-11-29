@@ -382,6 +382,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "swap_blocks_batch(Tensor src_ptrs, Tensor dst_ptrs,"
       "                  Tensor sizes) -> ()");
   cache_ops.impl("swap_blocks_batch", torch::kCPU, &swap_blocks_batch);
+  // The caller retains immutable pinned host sources until the stream event.
+  cache_ops.def(
+      "swap_blocks_batch.immutable_src(Tensor src_ptrs, Tensor dst_ptrs, "
+      "Tensor sizes) -> ()");
+  cache_ops.impl(
+      "swap_blocks_batch.immutable_src",
+      torch::kCPU,
+      &swap_blocks_batch_immutable_src);
   cache_ops.def(
       "indexer_k_quant_and_cache(Tensor k, Tensor! kv_cache,"
       "Tensor slot_mapping, int quant_block_size, str scale_fmt) -> ()");

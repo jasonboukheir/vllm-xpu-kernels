@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -243,7 +244,7 @@ def test_w4_cached_shape_honors_policy_changes(tmp_path):
     operations = [
         line
         for line in result.stdout.splitlines()
-        if ",exec,gpu,matmul," in line
+        if re.search(r",exec,gpu(?::\d+)?,matmul,", line)
     ]
     assert ["attr-deterministic:1" in op for op in operations] == [
         True,

@@ -183,7 +183,8 @@ void xpuAsyncMemcpyBatch(
     const uint64_t* src_ptrs,
     const uint64_t* dst_ptrs,
     const uint64_t* sizes,
-    int64_t n) {
+    int64_t n,
+    bool immutable_src) {
   if (n == 0) return;
 
   // Scan the first non-zero entry to determine copy direction.
@@ -226,17 +227,18 @@ void xpuAsyncMemcpyBatch(
   auto& queue = vllm::xpu::vllmGetQueue();
 
   if (host_to_device) {
-    // Pageable data needs a host-side snapshot. The offload worker owns its
-    // pinned source arena through DMA completion, just as for async D2H.
+    // The public default permits immediate mutation of every host source.
+    // Only callers holding immutable pinned ranges through DMA completion
+    // may bypass the snapshot, and batches can mix host allocation types.
     const auto ctx = queue.get_context();
-    std::vector<bool> pageable(n, false);
+    std::vector<bool> needs_snapshot(n, false);
     size_t staging_bytes = 0;
     for (int64_t i = 0; i < n; ++i) {
       if (sizes[i] == 0) continue;
       auto src = reinterpret_cast<const void*>(src_ptrs[i]);
-      pageable[i] =
-          sycl::get_pointer_type(src, ctx) == sycl::usm::alloc::unknown;
-      if (pageable[i]) staging_bytes += sizes[i];
+      needs_snapshot[i] = !immutable_src || sycl::get_pointer_type(src, ctx) !=
+                                                sycl::usm::alloc::host;
+      if (needs_snapshot[i]) staging_bytes += sizes[i];
     }
     at::DataPtr staging;
     auto* allocator = at::getHostAllocator(at::kXPU);
@@ -247,7 +249,7 @@ void xpuAsyncMemcpyBatch(
       const size_t bytes = sizes[i];
       if (!bytes) continue;
       auto src = reinterpret_cast<const void*>(src_ptrs[i]);
-      if (pageable[i]) {
+      if (needs_snapshot[i]) {
         std::memcpy(base + offset, src, bytes);
         src = base + offset;
         offset += bytes;
