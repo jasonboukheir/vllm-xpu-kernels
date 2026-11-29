@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -43,9 +48,14 @@ def _packed_int4_weight(k, n, device):
     return weight.transpose(0, 1).contiguous().transpose(0, 1)
 
 
+@pytest.fixture
+def deterministic_w4(monkeypatch):
+    monkeypatch.setattr(torch.backends.mkldnn, "deterministic", True)
+
+
 @pytest.mark.parametrize("m,k,n", SHAPES)
 @torch.inference_mode()
-def test_int4_gemm_w4a16_bf16_exact_shape_is_deterministic(m, k, n):
+def test_int4_gemm_w4a16_bf16_exact_shape_is_deterministic(m, k, n, deterministic_w4):
     """Production BF16 W4 group-128 GEMMs must be bitwise repeatable."""
     device = "xpu"
     dtype = torch.bfloat16
@@ -119,7 +129,7 @@ def test_int4_gemm_w4a16_bf16_exact_shape_is_deterministic(m, k, n):
 @pytest.mark.parametrize("k,n", BATCH_SEPARABILITY_SHAPES)
 @torch.inference_mode()
 def test_int4_gemm_w4a16_bf16_is_batch_separable(
-        k, n, record_property):
+        k, n, record_property, deterministic_w4):
     """M=4 and four M=1 calls must remain numerically equivalent.
 
     oneDNN determinism guarantees repeatability for a fixed primitive shape;
@@ -146,17 +156,20 @@ def test_int4_gemm_w4a16_bf16_is_batch_separable(
         GROUP_SIZE,
         None,
     )
-    independent = torch.cat([
-        torch.ops._xpu_C.int4_gemm_w4a16(
-            input_tensor[row:row + 1],
-            weight,
-            None,
-            scales,
-            zero_points,
-            GROUP_SIZE,
-            None,
-        ) for row in range(input_tensor.shape[0])
-    ])
+    independent = torch.cat(
+        [
+            torch.ops._xpu_C.int4_gemm_w4a16(
+                input_tensor[row : row + 1],
+                weight,
+                None,
+                scales,
+                zero_points,
+                GROUP_SIZE,
+                None,
+            )
+            for row in range(input_tensor.shape[0])
+        ]
+    )
     torch.xpu.synchronize()
 
     batched_cpu = batched.cpu()
@@ -173,7 +186,8 @@ def test_int4_gemm_w4a16_bf16_is_batch_separable(
     print(
         f"W4A16 M=4 vs 4xM=1 at K={k}, N={n}: exact={exact}, "
         f"mismatches={mismatches}, max_abs_diff={max_abs_diff}, "
-        f"mean_abs_diff={mean_abs_diff}")
+        f"mean_abs_diff={mean_abs_diff}"
+    )
 
     tolerance = 2 * torch.finfo(dtype).eps
     torch.testing.assert_close(
@@ -182,3 +196,57 @@ def test_int4_gemm_w4a16_bf16_is_batch_separable(
         atol=tolerance,
         rtol=tolerance,
     )
+
+
+@torch.inference_mode()
+def _emit_w4_policy_trace():
+    # ONEDNN_VERBOSE is read when the process initializes oneDNN. Exercise the
+    # same shape and data in one process so a stale wrapper LRU is observable.
+    m, k, n = 4, 5120, 96
+    torch.manual_seed(22)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device="xpu")
+    w = _packed_int4_weight(k, n, "xpu")
+    scales = torch.rand((k // GROUP_SIZE, n), dtype=x.dtype, device="xpu")
+    zp = torch.tensor([8], dtype=torch.int8, device="xpu")
+    outputs = []
+    for global_policy, mkldnn_policy in (
+        (True, False),
+        (False, False),
+        (False, True),
+    ):
+        torch.use_deterministic_algorithms(global_policy)
+        torch.backends.mkldnn.deterministic = mkldnn_policy
+        outputs.append(
+            torch.ops._xpu_C.int4_gemm_w4a16(
+                x, w, None, scales, zp, GROUP_SIZE, None
+            ).cpu()
+        )
+    torch.testing.assert_close(outputs[0], outputs[2], rtol=0, atol=0)
+
+
+def test_w4_cached_shape_honors_policy_changes(tmp_path):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import runpy, sys; runpy.run_path(sys.argv[1])"
+            "['_emit_w4_policy_trace']()",
+            str(Path(__file__).resolve()),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "ONEDNN_VERBOSE": "1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout
+    operations = [
+        line
+        for line in result.stdout.splitlines()
+        if ",exec,gpu,matmul," in line
+    ]
+    assert ["attr-deterministic:1" in op for op in operations] == [
+        True,
+        False,
+        True,
+    ], result.stdout
