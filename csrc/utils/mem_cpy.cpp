@@ -242,7 +242,16 @@ void xpuAsyncMemcpyBatch(
     }
     at::DataPtr staging;
     auto* allocator = at::getHostAllocator(at::kXPU);
-    if (staging_bytes) staging = allocator->allocate(staging_bytes);
+    if (staging_bytes) {
+      staging = allocator->allocate(staging_bytes);
+      // The allocator inserts the trailing event when staging is released.
+      // Register the stream before enqueue so a partial submit is covered.
+      TORCH_CHECK(
+          allocator->record_event(
+              staging.get(), staging.get_context(),
+              at::xpu::getCurrentXPUStream(dev)),
+          "Failed to register the XPU staging buffer on its copy stream");
+    }
     auto* base = static_cast<char*>(staging.get());
     size_t offset = 0;
     for (int64_t i = 0; i < n; ++i) {
@@ -255,10 +264,6 @@ void xpuAsyncMemcpyBatch(
         offset += bytes;
       }
       queue.memcpy(reinterpret_cast<void*>(dst_ptrs[i]), src, bytes);
-    }
-    if (staging_bytes) {
-      allocator->record_event(
-          base, staging.get_context(), at::xpu::getCurrentXPUStream(dev));
     }
   } else {
     // D2H or D2D: dst_is_pageable was probed once from the first non-zero
