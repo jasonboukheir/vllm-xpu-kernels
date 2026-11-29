@@ -368,13 +368,13 @@ struct KVarNReduceSplitOutputHadamardSpecializedKernel {
   }
 };
 
-/** Four columns per thread for the measured sixteen-split output path. */
+/** Two columns per thread for the sixteen-split output transform. */
 template <int KVWorkUnitTokens>
-struct KVarNReduceSplit16FourColumnOutputHadamardKernel {
+struct KVarNReduceSplit16OutputHadamardKernel {
   using Element = cutlass::half_t;
   using Params =
       typename KVarNReduceSplitOutputHadamardKernel<KVWorkUnitTokens>::Params;
-  static constexpr int kThreads = 64;
+  static constexpr int kThreads = 128;
   static_assert(cute::intel::sg_size == 16);
 
   struct SharedStorage {
@@ -414,7 +414,7 @@ struct KVarNReduceSplit16FourColumnOutputHadamardKernel {
     }
     sycl::group_barrier(workgroup);
 
-    float values[4] = {};
+    float values[2] = {};
     float denominator = 0.0f;
     CUTLASS_PRAGMA_UNROLL
     for (int split = 0; split < 16; ++split) {
@@ -422,15 +422,15 @@ struct KVarNReduceSplit16FourColumnOutputHadamardKernel {
       if (weight <= 0.0f) continue;
       int const base = ((batch * 16 + split) * 24 + head) * 256 + thread;
       CUTLASS_PRAGMA_UNROLL
-      for (int column = 0; column < 4; ++column) {
+      for (int column = 0; column < 2; ++column) {
         values[column] +=
-            static_cast<float>(params.partial_output[base + column * 64]) *
+            static_cast<float>(params.partial_output[base + column * kThreads]) *
             weight;
       }
       denominator += weight;
     }
     CUTLASS_PRAGMA_UNROLL
-    for (int column = 0; column < 4; ++column) {
+    for (int column = 0; column < 2; ++column) {
       // Preserve the reducer's first fp16 rounding boundary.
       values[column] = static_cast<float>(
           static_cast<Element>(values[column] / denominator));
@@ -439,7 +439,7 @@ struct KVarNReduceSplit16FourColumnOutputHadamardKernel {
     for (int stage = 0; stage < 4; ++stage) {
       int const span = 1 << stage;
       CUTLASS_PRAGMA_UNROLL
-      for (int column = 0; column < 4; ++column) {
+      for (int column = 0; column < 2; ++column) {
         float const partner =
             sycl::permute_group_by_xor(subgroup, values[column], span);
         values[column] = (thread & span) ? partner - values[column]
@@ -447,51 +447,35 @@ struct KVarNReduceSplit16FourColumnOutputHadamardKernel {
       }
     }
     CUTLASS_PRAGMA_UNROLL
-    for (int column = 0; column < 4; ++column) {
-      storage.output_row[thread + column * 64] = values[column];
+    for (int column = 0; column < 2; ++column) {
+      storage.output_row[thread + column * kThreads] = values[column];
     }
     sycl::group_barrier(workgroup);
 
-    // Only stages 4 and 5 cross subgroups. Each thread owns two disjoint
-    // butterfly pairs; both rounds finish before the next stage reads them.
+    // Every thread owns one disjoint butterfly pair for the three stages
+    // crossing a subgroup within its 128-element column.
     CUTLASS_PRAGMA_UNROLL
-    for (int stage = 4; stage < 6; ++stage) {
+    for (int stage = 4; stage < 7; ++stage) {
       int const span = 1 << stage;
-      CUTLASS_PRAGMA_UNROLL
-      for (int pair_thread = thread; pair_thread < 128; pair_thread += 64) {
-        int const pair = pair_thread / span;
-        int const offset = pair_thread - pair * span;
-        int const low = pair * 2 * span + offset;
-        int const high = low + span;
-        float const a = storage.output_row[low];
-        float const b = storage.output_row[high];
-        storage.output_row[low] = a + b;
-        storage.output_row[high] = a - b;
-      }
+      int const low = (thread / span) * 2 * span + thread % span;
+      int const high = low + span;
+      float const a = storage.output_row[low];
+      float const b = storage.output_row[high];
+      storage.output_row[low] = a + b;
+      storage.output_row[high] = a - b;
       sycl::group_barrier(workgroup);
     }
     CUTLASS_PRAGMA_UNROLL
-    for (int column = 0; column < 4; ++column) {
-      values[column] = storage.output_row[thread + column * 64];
+    for (int column = 0; column < 2; ++column) {
+      values[column] = storage.output_row[thread + column * kThreads];
     }
-    // Stages 6 and 7 exchange the four columns held by this thread.
+    // Stage 7 combines the two columns held by this thread.
+    float const a = values[0], b = values[1];
+    values[0] = a + b;
+    values[1] = a - b;
     CUTLASS_PRAGMA_UNROLL
-    for (int pair = 0; pair < 2; ++pair) {
-      float const a = values[pair * 2];
-      float const b = values[pair * 2 + 1];
-      values[pair * 2] = a + b;
-      values[pair * 2 + 1] = a - b;
-    }
-    CUTLASS_PRAGMA_UNROLL
-    for (int pair = 0; pair < 2; ++pair) {
-      float const a = values[pair];
-      float const b = values[pair + 2];
-      values[pair] = a + b;
-      values[pair + 2] = a - b;
-    }
-    CUTLASS_PRAGMA_UNROLL
-    for (int column = 0; column < 4; ++column) {
-      int const offset = (batch * 24 + head) * 256 + thread + column * 64;
+    for (int column = 0; column < 2; ++column) {
+      int const offset = (batch * 24 + head) * 256 + thread + column * kThreads;
       Element const transformed =
           static_cast<Element>(values[column] * (1.0f / 16.0f));
       if (params.write_bf16_output) {
@@ -765,7 +749,7 @@ struct KVarNDecodeD256G128DpasQ6PrefetchRecordCursorConfig {
     return cutlass::Status::kSuccess;
   }
 
-  template <class Reducer>
+  template <class Reducer, int GrfSize = 256>
   static void launch_output_hadamard_reducer(
       sycl::queue& queue,
       typename ReductionSplitOutputHadamardKernel::Params const& reduce_params,
@@ -775,7 +759,7 @@ struct KVarNDecodeD256G128DpasQ6PrefetchRecordCursorConfig {
     compat::experimental::launch_properties launch_props{
         syclex::work_group_scratch_size(Reducer::SharedStorageSize)};
     compat::experimental::kernel_properties kernel_props{
-        syclex::sub_group_size<cute::intel::sg_size>, intelex::grf_size<256>};
+        syclex::sub_group_size<cute::intel::sg_size>, intelex::grf_size<GrfSize>};
     compat::experimental::launch_policy policy{
         compat::dim3(1, Policy::NumQueryHeads, batch_size),
         compat::dim3(Reducer::kThreads, 1, 1),
@@ -833,8 +817,7 @@ struct KVarNDecodeD256G128DpasQ6PrefetchRecordCursorConfig {
             break;
           case 16:
             launch_output_hadamard_reducer<
-                KVarNReduceSplit16FourColumnOutputHadamardKernel<
-                    KVWorkUnitTokens>>(
+                KVarNReduceSplit16OutputHadamardKernel<KVWorkUnitTokens>, 128>(
                 queue, reduce_hadamard_params, params.kernel.shape.batch);
             break;
           case 32:

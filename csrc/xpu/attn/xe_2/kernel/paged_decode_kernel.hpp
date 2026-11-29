@@ -888,6 +888,10 @@ class ReduceSplitK {
             break;
           }
           ElementLSE weight = shared_storage.softmax_lse_slm_array[i];
+          if constexpr (FMHAKernel_::CollectiveMainloop::InitializeSplitScratchSentinels) {
+            // Empty per-row splits intentionally leave the partial uninitialized.
+            if (weight == ElementLSE(0)) continue;
+          }
 
           ElementLSE o_accum_val = static_cast<ElementLSE>(
               Oaccum(seq_idx, idx, i * num_heads_q + head_q, l_coord));

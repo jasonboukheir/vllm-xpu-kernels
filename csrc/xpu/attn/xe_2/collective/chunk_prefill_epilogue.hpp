@@ -771,6 +771,31 @@ class DecodeFwdEpilogue {
       barrier_arrive(ScopeWorkgroup, SemanticsRelease | SemanticsWGMemory);
       barrier_wait(ScopeWorkgroup, SemanticsAcquire | SemanticsWGMemory);
 
+      // One lane per Q row computes the four split weights once. Each of the
+      // 256 output dimensions uses these same values. Reuse the padded SLM
+      // rows after their source statistics have been consumed.
+      static_assert(2 * kQ <= kAlignedQ);
+      if (thr_id < kQ) {
+        int const q = thr_id;
+        float row_max = shared.a_max_data[q];
+        CUTLASS_PRAGMA_UNROLL
+        for (int kr = 1; kr < kReduceK; ++kr) {
+          row_max = sycl::fmax(row_max, shared.a_max_data[kr * kAlignedQ + q]);
+        }
+        float row_sum = 0.0f;
+        CUTLASS_PRAGMA_UNROLL
+        for (int kr = 0; kr < kReduceK; ++kr) {
+          int const idx = kr * kAlignedQ + q;
+          float const weight = sycl::native::exp2(shared.a_max_data[idx] - row_max);
+          row_sum += shared.a_sum_data[idx] * weight;
+          shared.a_max_data[idx] = weight;
+        }
+        shared.a_sum_data[q] = row_sum;
+        shared.a_sum_data[kQ + q] = row_max;
+      }
+      barrier_arrive(ScopeWorkgroup, SemanticsRelease | SemanticsWGMemory);
+      barrier_wait(ScopeWorkgroup, SemanticsAcquire | SemanticsWGMemory);
+
       ReduceFragA rA;
       ReduceFragARow rA_sum, rA_max;
       auto output_subtile = idx2crd(source_k, shape(ReduceSGLayout{}));
@@ -778,49 +803,24 @@ class DecodeFwdEpilogue {
           int(get<0>(output_subtile)) * size<0>(SGTileShapeO{});
       int const v_offset =
           int(get<1>(output_subtile)) * size<1>(SGTileShapeO{});
-
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < rA_max.size(); ++i) {
-        int const q_local = int(rA_max.tv_layout()(lane).value());
-        int const q = q_offset + q_local;
+        int const q = q_offset + int(rA_max.tv_layout()(lane).value());
         if (q < kQ) {
-          float global_max = shared.a_max_data[q];
-          CUTLASS_PRAGMA_UNROLL
-          for (int kr = 1; kr < kReduceK; ++kr) {
-            global_max =
-                sycl::fmax(global_max, shared.a_max_data[kr * kAlignedQ + q]);
-          }
-          float global_sum = 0.0f;
-          CUTLASS_PRAGMA_UNROLL
-          for (int kr = 0; kr < kReduceK; ++kr) {
-            float const weight = sycl::native::exp2(
-                shared.a_max_data[kr * kAlignedQ + q] - global_max);
-            global_sum += shared.a_sum_data[kr * kAlignedQ + q] * weight;
-          }
-          rA_max(i) = global_max;
-          rA_sum(i) = global_sum;
+          rA_max(i) = shared.a_sum_data[kQ + q];
+          rA_sum(i) = shared.a_sum_data[q];
         }
       }
-
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < rA.size(); ++i) {
         auto coord = rA.tv_layout()(lane, i);
         int const q = q_offset + int(get<0>(coord));
         int const v = v_offset + int(get<1>(coord));
         float value = 0.0f;
-        {
-          float global_max = shared.a_max_data[q];
-          CUTLASS_PRAGMA_UNROLL
-          for (int kr = 1; kr < kReduceK; ++kr) {
-            global_max =
-                sycl::fmax(global_max, shared.a_max_data[kr * kAlignedQ + q]);
-          }
-          CUTLASS_PRAGMA_UNROLL
-          for (int kr = 0; kr < kReduceK; ++kr) {
-            float const weight = sycl::native::exp2(
-                shared.a_max_data[kr * kAlignedQ + q] - global_max);
-            value += shared.a_data[(kr * kQ + q) * kV + v] * weight;
-          }
+        CUTLASS_PRAGMA_UNROLL
+        for (int kr = 0; kr < kReduceK; ++kr) {
+          value += shared.a_data[(kr * kQ + q) * kV + v] *
+                   shared.a_max_data[kr * kAlignedQ + q];
         }
         rA(i) = value;
       }

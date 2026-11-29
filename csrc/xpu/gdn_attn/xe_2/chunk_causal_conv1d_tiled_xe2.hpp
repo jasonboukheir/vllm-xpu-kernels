@@ -356,7 +356,7 @@ struct chunk_causal_conv1d_tiled_kernel {
     if (conv_bias != nullptr) {
 #pragma unroll
       for (int e = 0; e < elems_per_item; ++e) {
-        local_bias[e] = conv_bias[reordered_feat + e];
+        local_bias[e] = feat_valid ? conv_bias[reordered_feat + e] : 0.0f;
       }
     }
 
