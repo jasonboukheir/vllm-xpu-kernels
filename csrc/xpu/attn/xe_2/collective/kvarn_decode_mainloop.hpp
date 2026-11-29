@@ -243,20 +243,14 @@ struct KVarNFragmentLoader {
    * Column scales are page-wide; packed V, row scales, and zero points are
    * half-local contiguous ranges in the immutable xe2_dpas cache ABI.
    */
-  template <bool IncludeColumnScale = true>
   CUTLASS_DEVICE void
   prefetch_dpas_v_half_l1(std::uint8_t const* rec, int half, int thread) const {
     static_assert(DpasPacked);
     prefetch_lane_partition_l1<kVPackedHalfBytes>(
         rec + layout.v_packed_offset + half * kVPackedHalfBytes, thread);
-    if constexpr (IncludeColumnScale) {
-      prefetch_lane_partition_l1<kColumnBytes>(
-          rec + layout.v_s_col_offset, thread);
-    }
-    prefetch_lane_partition_l1<kHalfRowBytes>(
-        rec + layout.v_s_row_offset + half * kHalfRowBytes, thread);
-    prefetch_lane_partition_l1<kHalfRowBytes>(
-        rec + layout.v_zp_offset + half * kHalfRowBytes, thread);
+    // Row and column metadata are lane-contiguous direct loads. Hints for
+    // individual sub-line pieces duplicate the payload stream's cache lines.
+
   }
 
   template <int WordCount, int Bits = 4, class Fragment>
@@ -266,14 +260,19 @@ struct KVarNFragmentLoader {
         WordCount == kKPackedLaneWords || WordCount == kVPackedLaneWords);
     {
       CUTLASS_PRAGMA_UNROLL
-      for (int word_index = 0; word_index < WordCount; ++word_index) {
-        std::uint32_t const word =
-            load_u32(lane_bytes + word_index * sizeof(std::uint32_t));
+      for (int first = 0; first < WordCount; first += 2) {
+        // Use a two-word vector without imposing the vector alignment of an
+        // eight-word K fragment on externally supplied byte tensor views.
+        sycl::vec<std::uint32_t, 2> words;
+        __builtin_memcpy(&words, lane_bytes + first * sizeof(std::uint32_t), sizeof(words));
         CUTLASS_PRAGMA_UNROLL
-        for (int field = 0; field < 32 / Bits; ++field) {
-          dst(word_index * (32 / Bits) + field) =
-              static_cast<typename Fragment::value_type>(
-                  (word >> (Bits * field)) & ((1u << Bits) - 1));
+        for (int i = 0; i < 2; ++i) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int field = 0; field < 32 / Bits; ++field) {
+            dst((first + i) * (32 / Bits) + field) =
+                static_cast<typename Fragment::value_type>(
+                    (words[i] >> (Bits * field)) & ((1u << Bits) - 1));
+          }
         }
       }
     }
