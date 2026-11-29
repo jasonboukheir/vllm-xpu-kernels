@@ -27,7 +27,7 @@ static constexpr int conv1d_tile_size = 8;
 template <typename T, int Width, int TileT, bool ReorderInput>
 struct chunk_causal_conv1d_tiled_kernel {
  public:
-  static constexpr int sub_group_size = 16;
+  static constexpr int sub_group_size = 32;
   static constexpr int elems_per_item = 4;
   static constexpr int wg_size = 64;  // 4 subgroups per WG
 
@@ -680,7 +680,7 @@ void tiled_kernel_launcher(
     auto slm = sycl::local_accessor<char, 1>(sycl::range<1>(slm_bytes), cgh);
     cgh.parallel_for(
         range_main,
-        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(KERNEL_MAIN::sub_group_size)]] {
           char* slm_ptr =
               slm.template get_multi_ptr<sycl::access::decorated::no>()
                   .get_raw();
