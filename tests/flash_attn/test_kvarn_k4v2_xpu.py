@@ -181,9 +181,16 @@ def test_ragged_decode_and_fp16_tail_match_independent_attention(
     pages = pages[:batch]
     lookup = torch.tensor([-1, -1, -1, 0, -1], dtype=torch.int32, device="xpu")
     actual = torch.empty_like(query, device="xpu")
+    # A record can start at a 4-byte offset within a contiguous byte view.
+    offset = 4 if batch == 12 else 0
+    storage = torch.empty(
+        packed.numel() + offset, dtype=torch.uint8, device="xpu"
+    )
+    packed_view = storage[offset:].view_as(packed)
+    packed_view.copy_(packed)
     args = (
         query.xpu(),
-        packed.xpu(),
+        packed_view,
         torch.tensor(pages, dtype=torch.int32, device="xpu"),
         torch.tensor(lengths, dtype=torch.int32, device="xpu"),
         lookup,
@@ -191,7 +198,12 @@ def test_ragged_decode_and_fp16_tail_match_independent_attention(
         tail_v.xpu(),
     )
     scratch = (
-        torch.empty(batch, 24 * splits, 256, dtype=torch.float16, device="xpu"),
+        torch.full(
+            (batch, 24 * splits, 256),
+            float("nan"),
+            dtype=torch.float16,
+            device="xpu",
+        ),
         torch.full((batch, 24, splits), float("nan"), device="xpu"),
         torch.full((batch, 24, splits), float("nan"), device="xpu"),
     )
@@ -213,6 +225,10 @@ def test_ragged_decode_and_fp16_tail_match_independent_attention(
         [dequant_record(natural[p, h], layout) for h in range(4)]
         for p in range(5)
     ]
+    max_tiles = (max(lengths) + 63) // 64
+    tokens_per_split = 64 * ((max_tiles + splits - 1) // splits)
+    actual_lse = scratch[1].cpu()
+    partials = scratch[0].cpu().view(batch, splits, 24, 256)
     for b in range(batch):
         for h in range(24):
             hk = h // 6
@@ -228,9 +244,24 @@ def test_ragged_decode_and_fp16_tail_match_independent_attention(
                     for p in pages[b]
                 ]
             )[: lengths[b]].float()
-            expected[b, h] = (
-                (query[b, h].float() @ k.T / 16).softmax(-1) @ v
-            ).half()
+            logits = query[b, h].float() @ k.T / 16
+            expected[b, h] = (logits.softmax(-1) @ v).half()
+            if splits > 1:
+                expected_lse = torch.stack(
+                    [
+                        part.logsumexp(0)
+                        for part in logits.split(tokens_per_split)
+                    ]
+                )
+                n = expected_lse.numel()
+                assert n >= 2
+                torch.testing.assert_close(
+                    actual_lse[b, h, :n], expected_lse, atol=1e-3, rtol=2e-4
+                )
+                assert (
+                    actual_lse[b, h, n:] == torch.finfo(torch.float32).min
+                ).all()
+                assert torch.isnan(partials[b, n:, h]).all()
     torch.testing.assert_close(actual.cpu(), expected, rtol=0.006, atol=0.002)
     legacy = torch.empty_like(actual)
     torch.ops._vllm_fa2_C.kvarn_decode(

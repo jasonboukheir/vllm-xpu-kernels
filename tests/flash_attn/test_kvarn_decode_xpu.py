@@ -650,8 +650,24 @@ def test_q6_multisplit_lse_owns_all_six_distinct_query_rows() -> None:
         return output, softmax_lse
 
     q6_output, q6_lse = decode(Q6_PREFETCH_RECORD_CURSOR)
-    assert torch.isfinite(q6_lse).all()
-    assert torch.unique(q6_lse[0, :6].cpu(), dim=0).shape[0] == 6
+    actual_lse = q6_lse[0].cpu()
+    cpu_q = query[0].cpu().float()
+    for kv_head in range(4):
+        keys = (
+            torch.cat(
+                [
+                    dequant_record(canonical[block, kv_head], layout)[0]
+                    for block in range(num_blocks)
+                ]
+            )
+            .half()
+            .float()
+        )
+        heads = slice(kv_head * 6, (kv_head + 1) * 6)
+        logits = (cpu_q[heads] @ keys.T / 16).reshape(6, splits, -1)
+        torch.testing.assert_close(
+            actual_lse[heads], logits.logsumexp(-1), atol=1e-3, rtol=2e-4
+        )
     assert torch.isfinite(q6_output).all()
 
 
@@ -1117,6 +1133,7 @@ def test_ragged_b4_ignores_poisoned_globally_inactive_splits(
         max_kv_tiles + tiles_per_split - 1
     ) // tiles_per_split
 
+    assert 0 < globally_active_splits < splits
     for _ in range(3):
         temp_output.fill_(float("nan"))
         exp_sums.fill_(float("nan"))
@@ -1523,6 +1540,7 @@ def test_long_context_ragged_b4_matches_structured_oracle(
             splits,
             (max_work_units + work_units_per_split - 1) // work_units_per_split,
         )
+        assert globally_active_splits == splits
         for row, seq_len in enumerate(seq_lengths):
             work_units = (seq_len + work_unit_tokens - 1) // work_unit_tokens
             active_splits = min(
@@ -1531,16 +1549,10 @@ def test_long_context_ragged_b4_matches_structured_oracle(
             )
             assert torch.isfinite(partials_cpu[row, :active_splits]).all()
             assert torch.isfinite(softmax_lse_cpu[row, :, :active_splits]).all()
-            torch.testing.assert_close(
-                softmax_lse_cpu[row, :, active_splits:globally_active_splits],
-                torch.full(
-                    (24, globally_active_splits - active_splits),
-                    invalid_lse,
-                ),
-                atol=0,
-                rtol=0,
-            )
-        assert torch.isnan(softmax_lse_cpu[:, :, globally_active_splits:]).all()
+            assert (softmax_lse_cpu[row, :, :active_splits] > invalid_lse).all()
+            if active_splits < splits:
+                assert (softmax_lse_cpu[row, :, active_splits:] == invalid_lse).all()
+                assert torch.isnan(partials_cpu[row, active_splits:]).all()
         assert torch.isnan(legacy_max_logits_cpu).all()
 
         max_seq_len = max(seq_lengths)
