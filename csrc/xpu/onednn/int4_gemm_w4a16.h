@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdlib>
+#include <string_view>
+
 #include <c10/xpu/XPUStream.h>
 #include <dnnl.hpp>
 #include <torch/torch.h>
@@ -112,9 +115,18 @@ static inline void dnnl_matmul_w4a16_int4(
         group_size,
         zp_group_size);
   };
+  static const bool default_deterministic = [] {
+    const char* value = std::getenv("KVARN_ONEDNN_DETERMINISTIC");
+    if (value == nullptr) return true;
+    const std::string_view selector(value);
+    TORCH_CHECK(selector == "0" || selector == "1",
+                "KVARN_ONEDNN_DETERMINISTIC must be 0 or 1");
+    return selector == "1";
+  }();
   const auto& context = at::globalContext();
   auto& matmul_ext =
-      context.deterministicAlgorithms() || context.deterministicMkldnn()
+      default_deterministic || context.deterministicAlgorithms() ||
+              context.deterministicMkldnn()
           ? primitive(std::true_type{})
           : primitive(std::false_type{});
 

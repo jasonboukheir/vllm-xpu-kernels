@@ -227,7 +227,15 @@ def _emit_w4_policy_trace():
     torch.testing.assert_close(outputs[0], outputs[2], rtol=0, atol=0)
 
 
-def test_w4_cached_shape_honors_policy_changes(tmp_path):
+@pytest.mark.parametrize(
+    "selector,expected", [(None, True), ("1", True), ("0", False)]
+)
+def test_w4_cached_shape_honors_policy_changes(tmp_path, selector, expected):
+    env = {**os.environ, "ONEDNN_VERBOSE": "1"}
+    if selector is None:
+        env.pop("KVARN_ONEDNN_DETERMINISTIC", None)
+    else:
+        env["KVARN_ONEDNN_DETERMINISTIC"] = selector
     result = subprocess.run(
         [
             sys.executable,
@@ -237,7 +245,7 @@ def test_w4_cached_shape_honors_policy_changes(tmp_path):
             str(Path(__file__).resolve()),
         ],
         cwd=tmp_path,
-        env={**os.environ, "ONEDNN_VERBOSE": "1"},
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -250,6 +258,6 @@ def test_w4_cached_shape_honors_policy_changes(tmp_path):
     ]
     assert ["attr-deterministic:1" in op for op in operations] == [
         True,
-        False,
+        expected,
         True,
     ], result.stdout
