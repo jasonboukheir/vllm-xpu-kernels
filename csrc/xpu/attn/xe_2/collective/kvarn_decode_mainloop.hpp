@@ -260,19 +260,14 @@ struct KVarNFragmentLoader {
         WordCount == kKPackedLaneWords || WordCount == kVPackedLaneWords);
     {
       CUTLASS_PRAGMA_UNROLL
-      for (int first = 0; first < WordCount; first += 2) {
-        // Use a two-word vector without imposing the vector alignment of an
-        // eight-word K fragment on externally supplied byte tensor views.
-        sycl::vec<std::uint32_t, 2> words;
-        __builtin_memcpy(&words, lane_bytes + first * sizeof(std::uint32_t), sizeof(words));
+      for (int word_index = 0; word_index < WordCount; ++word_index) {
+        std::uint32_t const word =
+            load_u32(lane_bytes + word_index * sizeof(std::uint32_t));
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < 2; ++i) {
-          CUTLASS_PRAGMA_UNROLL
-          for (int field = 0; field < 32 / Bits; ++field) {
-            dst((first + i) * (32 / Bits) + field) =
-                static_cast<typename Fragment::value_type>(
-                    (words[i] >> (Bits * field)) & ((1u << Bits) - 1));
-          }
+        for (int field = 0; field < 32 / Bits; ++field) {
+          dst(word_index * (32 / Bits) + field) =
+              static_cast<typename Fragment::value_type>(
+                  (word >> (Bits * field)) & ((1u << Bits) - 1));
         }
       }
     }
