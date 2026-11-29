@@ -467,10 +467,14 @@ std::vector<torch::Tensor> causal_conv1d_non_spec(
         {num_v_heads / tp_size, non_spec_token + padding_size},
         torch::dtype(torch::kFloat32).device(device).requires_grad(false));
 
-    // The trial can be ablated independently while qualifying each toolchain.
+    // Allow the untiled reference path to be selected for toolchain comparisons.
     static const bool enable_tiled_prefill = [] {
       const char* value = std::getenv("VLLM_XPU_GDN_TILED_PREFILL");
-      return value && std::string_view(value) == "1";
+      if (!value) return true;
+      const std::string_view mode(value);
+      TORCH_CHECK(mode == "0" || mode == "1",
+                  "VLLM_XPU_GDN_TILED_PREFILL must be 0 or 1");
+      return mode == "1";
     }();
 
     // Determine whether fused l2norm is valid for the chosen conv1d path.
