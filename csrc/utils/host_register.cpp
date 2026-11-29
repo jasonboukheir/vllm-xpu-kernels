@@ -91,7 +91,7 @@ bool hostUnregister(void* ptr) {
   auto owner = device_entry(*it, queue.get_device());
   if (owner == it->devices.end()) return false;
   try {
-    for (const auto& copy : it->copies) {
+    for (auto& copy : it->copies) {
       if (copy.last) copy.last->wait_and_throw();
     }
     it->copies.clear();
