@@ -56,7 +56,9 @@ def deterministic_w4(monkeypatch):
 
 @pytest.mark.parametrize("m,k,n", SHAPES)
 @torch.inference_mode()
-def test_int4_gemm_w4a16_bf16_exact_shape_is_deterministic(m, k, n, deterministic_w4):
+def test_int4_gemm_w4a16_bf16_exact_shape_is_deterministic(
+    m, k, n, deterministic_w4
+):
     """Production BF16 W4 group-128 GEMMs must be bitwise repeatable."""
     device = "xpu"
     dtype = torch.bfloat16

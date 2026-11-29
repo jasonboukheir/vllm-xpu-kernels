@@ -90,7 +90,7 @@ def test_host_register_rejects_empty(device: str) -> None:
 
 
 def test_registered_mmap_range_lifetime_and_overlaps():
-    """Nested owners, partial lookups, mixed destinations and event retirement."""
+    """Check owners, overlapping ranges, mixed destinations and retirement."""
     page = mmap.PAGESIZE
     with mmap.mmap(-1, 6 * page) as arena:
         host = torch.frombuffer(arena, dtype=torch.uint8)
@@ -118,7 +118,9 @@ def test_registered_mmap_range_lifetime_and_overlaps():
             )
             host[2 * page + page // 2 : 3 * page + page // 2].fill_(93)
             torch.xpu.synchronize()
-            torch.testing.assert_close(device[:2 * page].cpu(), torch.full_like(cpu, 41))
+            torch.testing.assert_close(
+                device[:2 * page].cpu(), torch.full_like(cpu, 41)
+            )
             # The default operation snapshots even a fully registered source.
             packet(ptrs([start]), ptrs([device.data_ptr()]), ptrs([page]))
             host[page:2 * page].fill_(107)

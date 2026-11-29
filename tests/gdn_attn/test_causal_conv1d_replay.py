@@ -20,7 +20,7 @@ def test_qwen38_fresh_prefill_replay_is_exact(
     """Fresh Qwen3.8 prefills must ignore recycled convolution state.
 
     Both prompts exceed the tiled kernel's eight-token threshold. Recycled
-    cache contents must leave every output and the final cache bitwise identical.
+    cache contents must leave the outputs and final cache bitwise identical.
     """
     device = "xpu"
     dtype = torch.bfloat16

@@ -1551,7 +1551,8 @@ def test_long_context_ragged_b4_matches_structured_oracle(
             assert torch.isfinite(softmax_lse_cpu[row, :, :active_splits]).all()
             assert (softmax_lse_cpu[row, :, :active_splits] > invalid_lse).all()
             if active_splits < splits:
-                assert (softmax_lse_cpu[row, :, active_splits:] == invalid_lse).all()
+                inactive_lse = softmax_lse_cpu[row, :, active_splits:]
+                assert (inactive_lse == invalid_lse).all()
                 assert torch.isnan(partials_cpu[row, active_splits:]).all()
         assert torch.isnan(legacy_max_logits_cpu).all()
 
