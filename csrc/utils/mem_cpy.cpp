@@ -189,7 +189,7 @@ void xpuAsyncMemcpyBatch(
   // Scan the first non-zero entry to determine copy direction.
   // Also capture the device-side pointer so we can infer which XPU to use.
   const void* device_probe = nullptr;
-  bool needs_staging = false;
+  bool host_to_device = false;
   bool dst_is_pageable = false;  // D2H to pageable host -> sync copy
   for (int64_t i = 0; i < n; i++) {
     if (sizes[i] == 0) continue;
@@ -208,11 +208,11 @@ void xpuAsyncMemcpyBatch(
         (src_type == sycl::usm::alloc::host ||
          src_type == sycl::usm::alloc::unknown);
     bool dst_is_device = (dst_type == sycl::usm::alloc::device);
-    needs_staging = src_is_host && dst_is_device;
+    host_to_device = src_is_host && dst_is_device;
     // D2H to pageable host requires synchronous copy to avoid corruption.
     dst_is_pageable = !dst_is_device && (dst_type == sycl::usm::alloc::unknown);
     // Device-side pointer: dst for H2D, src for D2H or D2D.
-    device_probe = needs_staging ? first_dst : first_src;
+    device_probe = host_to_device ? first_dst : first_src;
     break;
   }
 
@@ -225,52 +225,38 @@ void xpuAsyncMemcpyBatch(
 
   auto& queue = vllm::xpu::vllmGetQueue();
 
-  // Compute total bytes needed for the H2D staging buffer.
-  uint64_t total_bytes = 0;
-  for (int64_t i = 0; i < n; i++) {
-    total_bytes += sizes[i];
-  }
-
-  if (needs_staging) {
-    // H2D: allocate one contiguous pinned staging buffer, snapshot all source
-    // blocks, then submit all async DMAs.  This avoids N separate allocator
-    // round-trips and protects against caller mutation after return.
-    auto staging = at::getHostAllocator(at::kXPU)->allocate(
-        static_cast<size_t>(total_bytes));
-    char* staging_ptr = static_cast<char*>(staging.get());
-    TORCH_CHECK(staging_ptr, "Failed to allocate pinned staging buffer");
-
-    // Phase 1: snapshot all source blocks into staging (pure CPU work).
-    size_t staging_offset = 0;
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
-      if (sz == 0) continue;
-      std::memcpy(
-          staging_ptr + staging_offset,
-          reinterpret_cast<const void*>(src_ptrs[i]),
-          sz);
-      staging_offset += sz;
+  if (host_to_device) {
+    // Pageable data needs a host-side snapshot. The offload worker owns its
+    // pinned source arena through DMA completion, just as for async D2H.
+    const auto ctx = queue.get_context();
+    std::vector<bool> pageable(n, false);
+    size_t staging_bytes = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      if (sizes[i] == 0) continue;
+      auto src = reinterpret_cast<const void*>(src_ptrs[i]);
+      pageable[i] =
+          sycl::get_pointer_type(src, ctx) == sycl::usm::alloc::unknown;
+      if (pageable[i]) staging_bytes += sizes[i];
     }
-
-    // Phase 2: submit async DMA from staging to device in a tight loop,
-    // maximising PCIe/copy-engine throughput without interleaved CPU work.
-    staging_offset = 0;
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
-      if (sz == 0) continue;
-      queue.memcpy(
-          reinterpret_cast<void*>(dst_ptrs[i]),
-          staging_ptr + staging_offset,
-          sz);
-      staging_offset += sz;
+    at::DataPtr staging;
+    auto* allocator = at::getHostAllocator(at::kXPU);
+    if (staging_bytes) staging = allocator->allocate(staging_bytes);
+    auto* base = static_cast<char*>(staging.get());
+    size_t offset = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      const size_t bytes = sizes[i];
+      if (!bytes) continue;
+      auto src = reinterpret_cast<const void*>(src_ptrs[i]);
+      if (pageable[i]) {
+        std::memcpy(base + offset, src, bytes);
+        src = base + offset;
+        offset += bytes;
+      }
+      queue.memcpy(reinterpret_cast<void*>(dst_ptrs[i]), src, bytes);
     }
-
-    // Keep the staging buffer alive until all submitted DMAs complete.
-    if (staging.get_context() != nullptr) {
-      at::getHostAllocator(at::kXPU)->record_event(
-          staging_ptr,
-          const_cast<void*>(staging.get_context()),
-          at::xpu::getCurrentXPUStream());
+    if (staging_bytes) {
+      allocator->record_event(
+          base, staging.get_context(), at::xpu::getCurrentXPUStream(dev));
     }
   } else {
     // D2H or D2D: dst_is_pageable was probed once from the first non-zero

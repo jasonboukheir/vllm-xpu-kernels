@@ -57,33 +57,37 @@ static inline void dnnl_matmul_w4a16_int4(
   int64_t ldb = mat2.strides()[mat2.dim() - 1] * 8;
   int64_t ldc = result.strides()[leading_dim];
 
-  auto f_attr = [&](primitive_attr& pattr) {
-    pattr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-    // Avoid floating-point global K-parallel strategies whose accumulation
-    // order can change between otherwise identical executions.
-    pattr.set_deterministic(true);
-    pattr.set_scales(
-        DNNL_ARG_WEIGHTS,
-        /* mask */ (1 << 0) + (1 << 1),
-        {group_size, 1},
-        get_onednn_dtype(scale));
-    if (zp.dim() == 1) {
-      pattr.set_zero_points(
-          DNNL_ARG_WEIGHTS,
-          /* mask */ 0,
-          {},
-          memory::data_type::s8);
-    } else {
-      pattr.set_zero_points(
+  // The attribute type selects a separate primitive LRU for each policy.
+  // A Torch policy change must take effect even for an already-cached shape.
+  auto make_attr = [&](auto deterministic) {
+    return [&, deterministic](primitive_attr& pattr) {
+      pattr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+      // Avoid floating-point global K-parallel strategies whose accumulation
+      // order can change between otherwise identical executions.
+      pattr.set_deterministic(deterministic.value);
+      pattr.set_scales(
           DNNL_ARG_WEIGHTS,
           /* mask */ (1 << 0) + (1 << 1),
           {group_size, 1},
-          memory::data_type::u4);
-    }
-    pattr.set_fpmath_mode(dnnl::fpmath_mode::f16, true);
-    if (in_dtype == at::ScalarType::BFloat16) {
-      pattr.set_fpmath_mode(dnnl::fpmath_mode::bf16, true);
-    }
+          get_onednn_dtype(scale));
+      if (zp.dim() == 1) {
+        pattr.set_zero_points(
+            DNNL_ARG_WEIGHTS,
+            /* mask */ 0,
+            {},
+            memory::data_type::s8);
+      } else {
+        pattr.set_zero_points(
+            DNNL_ARG_WEIGHTS,
+            /* mask */ (1 << 0) + (1 << 1),
+            {group_size, 1},
+            memory::data_type::u4);
+      }
+      pattr.set_fpmath_mode(dnnl::fpmath_mode::f16, true);
+      if (in_dtype == at::ScalarType::BFloat16) {
+        pattr.set_fpmath_mode(dnnl::fpmath_mode::bf16, true);
+      }
+    };
   };
 
   // ************************************************************
@@ -92,20 +96,27 @@ static inline void dnnl_matmul_w4a16_int4(
   at::Device curDevice = at::Device(at::kXPU, dev_id);
   auto engine = GpuEngineManager::Instance().get_engine(curDevice);
   int64_t zp_group_size = zp.dim() == 1 ? 1 : group_size;
-  auto& matmul_ext = matmul_primitive_create_and_cache(
-      jd,
-      trans_type_t::nt,
-      b_type,
-      m,
-      n,
-      k,
-      lda,
-      ldb,
-      ldc,
-      dev_id,
-      f_attr,
-      group_size,
-      zp_group_size);
+  auto primitive = [&](auto deterministic) -> auto& {
+    return matmul_primitive_create_and_cache(
+        jd,
+        trans_type_t::nt,
+        b_type,
+        m,
+        n,
+        k,
+        lda,
+        ldb,
+        ldc,
+        dev_id,
+        make_attr(deterministic),
+        group_size,
+        zp_group_size);
+  };
+  const auto& context = at::globalContext();
+  auto& matmul_ext =
+      context.deterministicAlgorithms() || context.deterministicMkldnn()
+          ? primitive(std::true_type{})
+          : primitive(std::false_type{});
 
   int arg_off = 0;
   // set scale and zero point for matmul args

@@ -103,7 +103,7 @@ void check_inputs(const at::Tensor& input, const at::Tensor& output) {
 void kvarn_hadamard_xe2(const at::Tensor& input, at::Tensor& output) {
   check_inputs(input, output);
   if (input.size(0) == 0) return;
-  auto& queue = c10::xpu::getCurrentXPUStream().queue();
+  auto& queue = c10::xpu::getCurrentXPUStream(input.device().index()).queue();
   const int64_t rows = input.size(0);
   const auto launch = [&](auto* input_ptr) {
     using input_t = std::remove_pointer_t<decltype(input_ptr)>;

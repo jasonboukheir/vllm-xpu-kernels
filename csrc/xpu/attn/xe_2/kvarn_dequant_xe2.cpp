@@ -75,7 +75,8 @@ void kvarn_dequant_xe2(
     int64_t value_bits) {
   check_inputs(packed_cache, key_out, value_out, value_bits);
 
-  auto& queue = c10::xpu::getCurrentXPUStream().queue();
+  auto& queue =
+      c10::xpu::getCurrentXPUStream(packed_cache.device().index()).queue();
   const auto* cache = packed_cache.data_ptr<uint8_t>();
   auto* key = reinterpret_cast<sycl::half*>(key_out.data_ptr<at::Half>());
   auto* value = reinterpret_cast<sycl::half*>(value_out.data_ptr<at::Half>());

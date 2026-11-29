@@ -678,13 +678,11 @@ struct KVarNDecodeFwdMainloop : DecodeFwdMainloop<
     // The binding requires contiguous half [slots,128,4,256] pools, so
     // width/pitch and every slot/head offset meet the block-2D contract.
     // A contiguous offset view can still have an unaligned base: retain
-    // scalar loads for that input, independently for K and V. K4V4 keeps
-    // its existing fragment loader and generated load path.
+    // scalar loads for that input, independently for K and V. Both compact
+    // formats store their resident tails as FP16.
     bool const block_tail_k =
-        ValueBits == 2 &&
         (reinterpret_cast<std::uintptr_t>(params.tail.key) & 63) == 0;
     bool const block_tail_v =
-        ValueBits == 2 &&
         (reinterpret_cast<std::uintptr_t>(params.tail.value) & 63) == 0;
 
     // Keep only page-wide metadata live across the sequential K64 loop.
@@ -756,10 +754,8 @@ struct KVarNDecodeFwdMainloop : DecodeFwdMainloop<
             } else {
               loader.template prefetch_dpas_page_l2<false>(next_rec, thr_id);
             }
-          } else if constexpr (ValueBits == 2) {
-            // The two-bit quality policy keeps more recent pages in FP16.
-            // Cover those pages with the same next-page lead time as packed
-            // history, without changing the arithmetic or K4V4 scheduling.
+          } else {
+            // Resident tails have the same layout for K4V2 and K4V4.
             bool const consumes_next_second_half =
                 next_page_tile + 1 < blk_k1 &&
                 (next_page_tile + 1) * 64 < actual_seq_len;

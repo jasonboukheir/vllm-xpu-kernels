@@ -52,102 +52,10 @@ struct KVarNDecodeD256G128Policy {
 static_assert(cute::size<1>(KVarNDecodeD256G128Policy::ShapeQK{}) == 64);
 static_assert(cute::size<1>(KVarNDecodeD256G128Policy::ShapeOut{}) == 256);
 
-/** KVarN-only reduction for the serving-optimal fixed 16-way KV split.
- *
- * Keeping this kernel here is intentional: putting the specialization in the
- * generic paged-decode reducer forces every attention configuration to be
- * re-instantiated during each KVarN tuning iteration.
- */
-template <int KVWorkUnitTokens>
-struct KVarNReduceSplit16Kernel {
-  using Element = cutlass::half_t;
-  static_assert(cute::intel::sg_size == 16);
-
-  struct Params {
-    Element* output;
-    Element const* partial_output;
-    float const* softmax_lse_accum;
-    int const* seq_lens;
-    int kv_tiles_per_split;
-  };
-
-  struct SharedStorage {};
-  static constexpr int SharedStorageSize = 0;
-
-  CUTLASS_DEVICE
-  void operator()(Params const& params, char*) {
-    using namespace sycl::ext::oneapi::this_work_item;
-
-    constexpr int kSplits = 16;
-    constexpr int kThreads = 128;
-    constexpr int kSubgroups = kThreads / cute::intel::sg_size;
-
-    int const head = int(BlockIdxY());
-    int const batch = int(BlockIdxZ());
-    int const thread = int(ThreadIdxX());
-    int const lane = thread % cute::intel::sg_size;
-    int const subgroup_id = thread / cute::intel::sg_size;
-    auto subgroup = get_sub_group();
-
-    int const kv_tiles =
-        cute::ceil_div(params.seq_lens[batch], KVWorkUnitTokens);
-    int const active_splits =
-        cute::ceil_div(kv_tiles, params.kv_tiles_per_split);
-    int const stats_offset =
-        (batch * KVarNDecodeD256G128Policy::NumQueryHeads + head) * kSplits +
-        lane;
-
-    float const invalid_lse =
-        cutlass::platform::numeric_limits<float>::lowest();
-    float const local_lse = lane < active_splits
-                                ? params.softmax_lse_accum[stats_offset]
-                                : invalid_lse;
-    bool const valid = local_lse > invalid_lse;
-
-    float const global_max_lse =
-        sycl::reduce_over_group(subgroup, local_lse, sycl::maximum<>());
-    constexpr float kLog2e = 1.4426950408889634f;
-    float const weight =
-        valid ? sycl::native::exp2((local_lse - global_max_lse) * kLog2e)
-              : 0.0f;
-    float const denominator =
-        sycl::reduce_over_group(subgroup, weight, sycl::plus<>());
-    float const inverse_denominator = 1.0f / denominator;
-
-    for (int dim = subgroup_id; dim < KVarNDecodeD256G128Policy::HeadDim;
-         dim += kSubgroups) {
-      int const partial_offset =
-          ((batch * kSplits + lane) * KVarNDecodeD256G128Policy::NumQueryHeads +
-           head) *
-              KVarNDecodeD256G128Policy::HeadDim +
-          dim;
-      float const partial =
-          valid ? static_cast<float>(params.partial_output[partial_offset]) *
-                      weight
-                : 0.0f;
-      float const numerator =
-          sycl::reduce_over_group(subgroup, partial, sycl::plus<>());
-      if (lane == 0) {
-        int const output_offset =
-            (batch * KVarNDecodeD256G128Policy::NumQueryHeads + head) *
-                KVarNDecodeD256G128Policy::HeadDim +
-            dim;
-        params.output[output_offset] =
-            static_cast<Element>(numerator * inverse_denominator);
-      }
-    }
-  }
-};
-
-/** KVarN-only reduction for the B12 serving-optimal 32-way KV split.
- *
- * The generic reducer launches several workgroups per output row. KVarN's
- * fixed D256 shape instead fits one output dimension per thread and all 32
- * split statistics in a small shared array, so one workgroup completes each
- * (batch, query-head) row without another scheduling level.
- */
-template <int KVWorkUnitTokens>
-struct KVarNReduceSplit32Kernel {
+/** One workgroup per head. Adjacent lanes read adjacent output components
+ *  of the same split and share a small array of split weights. */
+template <int KVWorkUnitTokens, int kSplits>
+struct KVarNReduceSplitKernel {
   using Element = cutlass::half_t;
 
   struct Params {
@@ -158,7 +66,6 @@ struct KVarNReduceSplit32Kernel {
     int kv_tiles_per_split;
   };
 
-  static constexpr int kSplits = 32;
   static constexpr int kThreads = KVarNDecodeD256G128Policy::HeadDim;
   static constexpr int SharedStorageSize = kSplits * sizeof(float);
 
@@ -677,8 +584,8 @@ struct KVarNDecodeD256G128DpasQ6PrefetchRecordCursorConfig {
       cutlass::fmha::kernel::XeReduceSplitKTileScheduler,
       Kernel>;
   static constexpr int KVWorkUnitTokens = Policy::KVTile;
-  using ReductionSplit16Kernel = KVarNReduceSplit16Kernel<KVWorkUnitTokens>;
-  using ReductionSplit32Kernel = KVarNReduceSplit32Kernel<KVWorkUnitTokens>;
+  using ReductionSplit16Kernel = KVarNReduceSplitKernel<KVWorkUnitTokens, 16>;
+  using ReductionSplit32Kernel = KVarNReduceSplitKernel<KVWorkUnitTokens, 32>;
   using ReductionSplitOutputHadamardKernel =
       KVarNReduceSplitOutputHadamardKernel<KVWorkUnitTokens>;
   template <int NumSplits>
@@ -960,7 +867,7 @@ struct KVarNDecodeD256G128DpasQ6PrefetchRecordCursorConfig {
               ReductionSplit16Kernel::SharedStorageSize)};
       compat::experimental::launch_policy reduce16_policy{
           compat::dim3(1, Policy::NumQueryHeads, params.kernel.shape.batch),
-          compat::dim3(128, 1, 1),
+          compat::dim3(ReductionSplit16Kernel::kThreads, 1, 1),
           reduce16_launch_props,
           reduce_kernel_props};
       compat::experimental::launch<

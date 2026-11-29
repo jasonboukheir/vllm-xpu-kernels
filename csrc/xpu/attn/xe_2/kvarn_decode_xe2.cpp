@@ -325,7 +325,7 @@ void kvarn_decode_with_scratch_xe2(
   // validated and stream-tracked for extension compatibility but is unused.
   args.softmax_lse_accum = exp_sums.data_ptr<float>();
   args.legacy_max_logits = max_logits.data_ptr<float>();
-  auto& queue = c10::xpu::getCurrentXPUStream().queue();
+  auto& queue = c10::xpu::getCurrentXPUStream(query.device().index()).queue();
   auto status =
       value_bits == 2
           ? KVarNDecodeD256G128DpasQ6PrefetchRecordCursorConfig<2>::run(
@@ -500,7 +500,8 @@ void kvarn_materialize_packed_kv_xe2(
   auto* value = static_cast<cutlass::half_t*>(value_output.data_ptr());
   int const max_blocks = static_cast<int>((max_seq_len + kGroup - 1) / kGroup);
   int const table_stride = static_cast<int>(block_table.stride(0));
-  auto& queue = c10::xpu::getCurrentXPUStream().queue();
+  auto& queue =
+      c10::xpu::getCurrentXPUStream(packed_cache.device().index()).queue();
   auto launch = [&](auto bits) {
     constexpr int ValueBits = decltype(bits)::value;
     queue.parallel_for(
@@ -526,12 +527,22 @@ void kvarn_materialize_packed_kv_xe2(
                        : nullptr;
           cutlass::fmha::collective::KVarNFragmentLoader<false, ValueBits>
               loader{layout, tail, page_table, table_stride};
-          int const local_id = static_cast<int>(item.get_local_linear_id());
-          for (int linear = local_id; linear < kGroup * kHeadDim;
-               linear += 256) {
-            int const token = linear / kHeadDim;
-            int const dim = linear % kHeadDim;
-            if (token_base + token >= seq_len) continue;
+          int const dim = static_cast<int>(item.get_local_linear_id());
+          float kcol = 0.0f, kzp = 0.0f, vcol = 0.0f;
+          if (slot < 0) {
+            kcol = decltype(loader)::load_f16(
+                rec + layout.k_s_col_offset + 2 * dim);
+            kzp =
+                decltype(loader)::load_f16(rec + layout.k_zp_offset + 2 * dim);
+            vcol = decltype(loader)::load_f16(
+                rec + layout.v_s_col_offset + 2 * dim);
+          }
+          std::int64_t const out_base =
+              (static_cast<std::int64_t>(cumulative[request]) + token_base) *
+                  kKVHeads * kHeadDim +
+              kv_head * kHeadDim + dim;
+          for (int token = 0; token < kGroup && token_base + token < seq_len;
+               ++token) {
             float kval;
             float vval;
             if (slot < 0) {
@@ -541,14 +552,8 @@ void kvarn_materialize_packed_kv_xe2(
               float const vq =
                   dpas_layout ? loader.load_v_dpas_quantized(rec, token, dim)
                               : loader.load_v_quantized(rec, token, dim);
-              float const kcol = decltype(loader)::load_f16(
-                  rec + layout.k_s_col_offset + 2 * dim);
-              float const kzp = decltype(loader)::load_f16(
-                  rec + layout.k_zp_offset + 2 * dim);
               float const krow = decltype(loader)::load_f16(
                   rec + layout.k_s_row_offset + 2 * token);
-              float const vcol = decltype(loader)::load_f16(
-                  rec + layout.v_s_col_offset + 2 * dim);
               float const vrow = decltype(loader)::load_f16(
                   rec + layout.v_s_row_offset + 2 * token);
               float const vzp = decltype(loader)::load_f16(
@@ -559,10 +564,8 @@ void kvarn_materialize_packed_kv_xe2(
               kval = loader.load_tail(tail.key, slot, token, kv_head, dim);
               vval = loader.load_tail(tail.value, slot, token, kv_head, dim);
             }
-            std::int64_t const out_token =
-                cumulative[request] + token_base + token;
             std::int64_t const out_index =
-                (out_token * kKVHeads + kv_head) * kHeadDim + dim;
+                out_base + token * kKVHeads * kHeadDim;
             key[out_index] = static_cast<cutlass::half_t>(kval);
             value[out_index] = static_cast<cutlass::half_t>(vval);
           }

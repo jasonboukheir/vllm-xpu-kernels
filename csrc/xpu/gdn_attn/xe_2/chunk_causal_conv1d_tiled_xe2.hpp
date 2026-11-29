@@ -136,8 +136,7 @@ struct chunk_causal_conv1d_tiled_kernel {
   }
   static inline void act_silu(float& x) { act_swish(x, 1.0f); }
 
-  [[sycl::reqd_sub_group_size(sub_group_size)]] void
-  operator()(sycl::nd_item<2> item) const {
+  void operator()(sycl::nd_item<2> item) const {
     const int k_head_id = item.get_group(1);
     const int local_id = item.get_local_linear_id();
 
@@ -337,7 +336,7 @@ struct chunk_causal_conv1d_tiled_kernel {
     // ========================================================================
     // Phase 2: Each item computes conv1d for its own feature lanes
     // ========================================================================
-    if (!feat_valid) return;
+    // Inactive features still participate in the fused norm collectives.
 
     bool is_q = (feat < q_dim);
     bool is_k = (!is_q && feat < q_dim + k_dim);
@@ -349,7 +348,7 @@ struct chunk_causal_conv1d_tiled_kernel {
 #pragma unroll
       for (int e = 0; e < elems_per_item; ++e) {
         local_weights[w * elems_per_item + e] =
-            conv_weights[(reordered_feat + e) * Width + w];
+            feat_valid ? conv_weights[(reordered_feat + e) * Width + w] : T(0);
       }
     }
 
@@ -374,9 +373,10 @@ struct chunk_causal_conv1d_tiled_kernel {
         int slot = t + w;
 #pragma unroll
         for (int e = 0; e < elems_per_item; ++e) {
-          res[e] += static_cast<float>(
-                        slm_input[slot * feats_per_wg + local_feat + e]) *
-                    static_cast<float>(local_weights[w * elems_per_item + e]);
+          if (feat_valid)
+            res[e] += static_cast<float>(
+                          slm_input[slot * feats_per_wg + local_feat + e]) *
+                      static_cast<float>(local_weights[w * elems_per_item + e]);
         }
       }
 
@@ -437,7 +437,7 @@ struct chunk_causal_conv1d_tiled_kernel {
         // Combine all subgroup partial sums
         float q_total = 0.0f;
         float k_total = 0.0f;
-        for (int i = 0; i < num_subgroups_per_wg; ++i) {
+        for (uint32_t i = 0; i < sg.get_group_linear_range(); ++i) {
           q_total += norm_slm[i * 2];
           k_total += norm_slm[i * 2 + 1];
         }
@@ -459,6 +459,7 @@ struct chunk_causal_conv1d_tiled_kernel {
         }
       }
 
+      if (!feat_valid) continue;
       // Write output
       int token_in_seq = tile_start_in_seq + t;
       int out_token_id = pre_chunks * chunk_size_xe2 + token_in_seq;
@@ -569,6 +570,7 @@ struct chunk_causal_conv1d_tiled_kernel {
     // ========================================================================
     // Phase 3: Save conv_state for the last tile of each sequence
     // ========================================================================
+    if (!feat_valid) return;
     if (tile_start_in_seq + TileT >= seq_len && seq_len > 1) {
       int last_slot = (tile_tokens - 1) + (Width - 1);
 #pragma unroll
@@ -676,42 +678,45 @@ void tiled_kernel_launcher(
 
   queue.submit([&](sycl::handler& cgh) {
     auto slm = sycl::local_accessor<char, 1>(sycl::range<1>(slm_bytes), cgh);
-    cgh.parallel_for(range_main, [=](sycl::nd_item<2> item) {
-      char* slm_ptr =
-          slm.template get_multi_ptr<sycl::access::decorated::no>().get_raw();
+    cgh.parallel_for(
+        range_main,
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+          char* slm_ptr =
+              slm.template get_multi_ptr<sycl::access::decorated::no>()
+                  .get_raw();
 
-      KERNEL_MAIN task(
-          q_out,
-          k_out,
-          v_out,
-          z_out,
-          b_out,
-          a_out,
-          mixed_qkvz,
-          mixed_ba,
-          conv_weights,
-          conv_bias,
-          conv_states,
-          conv_states_strides,
-          conv_states_tmp,
-          query_start_loc,
-          cache_indices,
-          has_initial_state,
-          token_indx,
-          act_mode,
-          pad_slot_id,
-          batch_size,
-          num_k_heads,
-          head_k_dim,
-          num_v_heads,
-          head_v_dim,
-          qkvz_elems,
-          conv_elems,
-          num_virtual_tokens,
-          slm_ptr,
-          fuse_l2norm);
-      task(item);
-    });
+          KERNEL_MAIN task(
+              q_out,
+              k_out,
+              v_out,
+              z_out,
+              b_out,
+              a_out,
+              mixed_qkvz,
+              mixed_ba,
+              conv_weights,
+              conv_bias,
+              conv_states,
+              conv_states_strides,
+              conv_states_tmp,
+              query_start_loc,
+              cache_indices,
+              has_initial_state,
+              token_indx,
+              act_mode,
+              pad_slot_id,
+              batch_size,
+              num_k_heads,
+              head_k_dim,
+              num_v_heads,
+              head_v_dim,
+              qkvz_elems,
+              conv_elems,
+              num_virtual_tokens,
+              slm_ptr,
+              fuse_l2norm);
+          task(item);
+        });
   });
 
   // Update conv states from tmp buffer

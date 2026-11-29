@@ -395,7 +395,8 @@ void kvarn_pack_balanced_kv_xe2(
   // kernel still masks invalid IDs defensively, but duplicate valid IDs are
   // outside this operator's contract because they would create multiple
   // workgroups writing the same cache record.
-  auto& queue = c10::xpu::getCurrentXPUStream().queue();
+  auto& queue =
+      c10::xpu::getCurrentXPUStream(packed_cache.device().index()).queue();
   auto launch = [&](auto bits) {
     constexpr int ValueBits = decltype(bits)::value;
     const int64_t rows =

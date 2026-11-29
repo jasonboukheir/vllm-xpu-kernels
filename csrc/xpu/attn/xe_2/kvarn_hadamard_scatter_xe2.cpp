@@ -204,20 +204,6 @@ class KVarNHadamardQKVScatterKernel {
     const int kv_row = local_row - kQueryHeads;
     const int kv = kv_row & 1;
     const int head = is_query ? local_row : kv_row >> 1;
-    const input_t* src =
-        is_query
-            ? query_ + token * query_token_stride_ + head * query_head_stride_
-            : (kv == 0
-                   ? key_ + token * key_token_stride_ + head * key_head_stride_
-                   : value_ + token * value_token_stride_ +
-                         head * value_head_stride_);
-    float x[kValuesPerLane];
-#pragma unroll
-    for (int j = 0; j < kValuesPerLane; ++j) {
-      x[j] = static_cast<float>(src[lane + j * kSubgroup]);
-    }
-    hadamard_256(x, item.get_sub_group(), lane);
-
     sycl::half* dst_base = nullptr;
     if (is_query) {
       dst_base = query_output_ + token * query_output_token_stride_ +
@@ -235,6 +221,20 @@ class KVarNHadamardQKVScatterKernel {
                  static_cast<int64_t>(pool_slot) * pool_block_stride_ +
                  position * pool_token_stride_ + head * pool_head_stride_;
     }
+    const input_t* src =
+        is_query
+            ? query_ + token * query_token_stride_ + head * query_head_stride_
+            : (kv == 0
+                   ? key_ + token * key_token_stride_ + head * key_head_stride_
+                   : value_ + token * value_token_stride_ +
+                         head * value_head_stride_);
+    float x[kValuesPerLane];
+#pragma unroll
+    for (int j = 0; j < kValuesPerLane; ++j) {
+      x[j] = static_cast<float>(src[lane + j * kSubgroup]);
+    }
+    hadamard_256(x, item.get_sub_group(), lane);
+
 #pragma unroll
     for (int j = 0; j < kValuesPerLane; ++j) {
       dst_base[lane + j * kSubgroup] = sycl::half(x[j] * (1.0f / 16.0f));
@@ -362,7 +362,7 @@ static void kvarn_hadamard_qkv_scatter_impl_xe2(
       "query head dimension and query_output must be contiguous");
   if (query.size(0) == 0) return;
 
-  auto& queue = c10::xpu::getCurrentXPUStream().queue();
+  auto& queue = c10::xpu::getCurrentXPUStream(query.device().index()).queue();
   constexpr int kRowsPerToken = kQueryHeads + 2 * kKvHeads;
   const int64_t rows = query.size(0) * kRowsPerToken;
   const auto launch = [&](auto* query_ptr, auto* key_ptr, auto* value_ptr) {
@@ -495,7 +495,7 @@ void kvarn_hadamard_scatter_xe2(
   check_inputs(
       key, value, slot_mapping, block_to_slot, tail_key, tail_value, group);
   if (key.size(0) == 0) return;
-  auto& queue = c10::xpu::getCurrentXPUStream().queue();
+  auto& queue = c10::xpu::getCurrentXPUStream(key.device().index()).queue();
   const int64_t rows = key.size(0) * kKvHeads * 2;
   const auto launch = [&](auto* key_ptr, auto* value_ptr) {
     using input_t = std::remove_pointer_t<decltype(key_ptr)>;

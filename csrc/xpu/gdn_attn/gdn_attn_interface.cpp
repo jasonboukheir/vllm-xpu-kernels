@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <string_view>
 #include <sycl/sycl.hpp>
 #include <torch/all.h>
 
@@ -465,12 +467,11 @@ std::vector<torch::Tensor> causal_conv1d_non_spec(
         {num_v_heads / tp_size, non_spec_token + padding_size},
         torch::dtype(torch::kFloat32).device(device).requires_grad(false));
 
-    // The SLM-tiled prefill kernel is disabled for correctness. It has produced
-    // corrupted q/k/v for prefills of at least one tile on Arc B70 with oneAPI
-    // 2026.0, even after its work-group metadata broadcast was replaced with
-    // per-work-item recomputation. Keep the dispatch explicit so it can be
-    // re-enabled only after a device-level determinism regression passes.
-    constexpr bool enable_tiled_prefill = false;
+    // The trial can be ablated independently while qualifying each toolchain.
+    static const bool enable_tiled_prefill = [] {
+      const char* value = std::getenv("VLLM_XPU_GDN_TILED_PREFILL");
+      return value && std::string_view(value) == "1";
+    }();
 
     // Determine whether fused l2norm is valid for the chosen conv1d path.
     // Tiled kernel: only valid when all Q+K features fit in a single
