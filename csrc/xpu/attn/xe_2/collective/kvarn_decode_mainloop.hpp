@@ -158,14 +158,12 @@ struct KVarNFragmentLoader {
   CUTLASS_DEVICE static void
   prefetch_lane_partition_l1(std::uint8_t const* range, int thread) {
     namespace syclex = sycl::ext::oneapi::experimental;
-    constexpr int line_bytes = 64;
-    static_assert(RangeBytes % line_bytes == 0);
-    CUTLASS_PRAGMA_UNROLL
-    for (int offset = thread * line_bytes; offset < RangeBytes;
-         offset += kPagePrefetchThreads * line_bytes) {
-      syclex::prefetch(
-          range + offset, line_bytes, syclex::properties{syclex::prefetch_hint_L1});
-    }
+    static_assert(RangeBytes % kPagePrefetchThreads == 0);
+    constexpr int kBytesPerThread = RangeBytes / kPagePrefetchThreads;
+    syclex::prefetch(
+        range + thread * kBytesPerThread,
+        kBytesPerThread,
+        syclex::properties{syclex::prefetch_hint_L1});
   }
 
   template <bool FullPage>
@@ -266,23 +264,17 @@ struct KVarNFragmentLoader {
   fill_packed_lane_fragment(Fragment& dst, std::uint8_t const* lane_bytes) {
     static_assert(
         WordCount == kKPackedLaneWords || WordCount == kVPackedLaneWords);
-    // External caches may be contiguous yet start at a sub-vector offset.
-    // memcpy preserves the byte-storage aliasing contract in either case.
-    using PackedWords = sycl::vec<std::uint32_t, WordCount>;
-    PackedWords words;
-    if (reinterpret_cast<std::uintptr_t>(lane_bytes) % alignof(PackedWords) == 0) {
-      __builtin_memcpy(&words, __builtin_assume_aligned(lane_bytes, alignof(PackedWords)),
-                       sizeof(words));
-    } else {
-      __builtin_memcpy(&words, lane_bytes, sizeof(words));
-    }
-    CUTLASS_PRAGMA_UNROLL
-    for (int wi = 0; wi < WordCount; ++wi) {
+    {
       CUTLASS_PRAGMA_UNROLL
-      for (int field = 0; field < 32 / Bits; ++field) {
-        dst(wi * (32 / Bits) + field) =
-            static_cast<typename Fragment::value_type>(
-                (words[wi] >> (Bits * field)) & ((1u << Bits) - 1));
+      for (int word_index = 0; word_index < WordCount; ++word_index) {
+        std::uint32_t const word =
+            load_u32(lane_bytes + word_index * sizeof(std::uint32_t));
+        CUTLASS_PRAGMA_UNROLL
+        for (int field = 0; field < 32 / Bits; ++field) {
+          dst(word_index * (32 / Bits) + field) =
+              static_cast<typename Fragment::value_type>(
+                  (word >> (Bits * field)) & ((1u << Bits) - 1));
+        }
       }
     }
   }
@@ -696,8 +688,6 @@ struct KVarNDecodeFwdMainloop : DecodeFwdMainloop<
     // Keep only page-wide metadata live across the sequential K64 loop.
     using KDimMetadataFragment = decltype(reduce<0>(tSrQ, sycl::plus<void>{}));
     static_assert(KDimMetadataFragment{}.size() == 4);
-    KDimMetadataFragment k_page_scale[4];
-    KDimMetadataFragment k_page_zp[4];
     int record_cursor_slot = 0;
     std::uint8_t const* record_cursor = nullptr;
     for (int k_tile = blk_k0; k_tile < blk_k1; ++k_tile) {
@@ -710,7 +700,6 @@ struct KVarNDecodeFwdMainloop : DecodeFwdMainloop<
       if (k_tile * 64 >= actual_seq_len) {
         break;
       }
-      bool const refresh_record = (k_tile & 1) == 0 || k_tile == blk_k0;
       int slot;
       std::uint8_t const* rec;
       {
@@ -720,6 +709,7 @@ struct KVarNDecodeFwdMainloop : DecodeFwdMainloop<
         // iteration always refreshes, so neither cursor value is observed
         // before initialization.  A page cannot switch between packed and
         // hybrid storage across its halves.
+        bool const refresh_record = (k_tile & 1) == 0 || k_tile == blk_k0;
         if (refresh_record) {
           int const physical = loader.physical_block(idx_b, k_tile);
           record_cursor_slot = params.tail.block_to_slot[physical];
@@ -786,18 +776,19 @@ struct KVarNDecodeFwdMainloop : DecodeFwdMainloop<
         for (int d_tile = 0; d_tile < 256; d_tile += 64) {
           copy(copy_q, tQgQ(_, _, _, d_tile / 64), tQrQ);
           reorder(tQrQ, tSrQ);
+          KDimMetadataFragment k_dim_scale;
           if (slot < 0) {
-            auto& k_dim_scale = k_page_scale[d_tile / 64];
-            auto& k_dim_zp = k_page_zp[d_tile / 64];
             int const lane = sycl::ext::oneapi::this_work_item::get_sub_group()
                                  .get_local_id()[0];
-            if (refresh_record) {
+            KDimMetadataFragment k_dim_zp;
+            {
               CUTLASS_PRAGMA_UNROLL
               for (int i = 0; i < k_dim_scale.size(); ++i) {
                 int const dim = d_tile + lane + i * intel::sg_size;
-                k_dim_scale(i) = loader.load_f16(
-                    rec + params.kvarn.k_s_col_offset + 2 * dim);
-                k_dim_zp(i) = loader.load_f16(
+                k_dim_scale(i) =
+                    KVarNFragmentLoader<false, ValueBits>::load_f16(
+                        rec + params.kvarn.k_s_col_offset + 2 * dim);
+                k_dim_zp(i) = KVarNFragmentLoader<false, ValueBits>::load_f16(
                     rec + params.kvarn.k_zp_offset + 2 * dim);
               }
             }
@@ -879,11 +870,11 @@ struct KVarNDecodeFwdMainloop : DecodeFwdMainloop<
         }
       }
 
-      if (slot < 0) {
-        if (refresh_record) {
-          loader.template prefetch_dpas_v_half_l1<true>(rec, k_tile & 1, thr_id);
-        } else {
-          loader.template prefetch_dpas_v_half_l1<false>(rec, k_tile & 1, thr_id);
+      {
+        if (slot < 0) {
+          {
+            loader.prefetch_dpas_v_half_l1(rec, k_tile & 1, thr_id);
+          }
         }
       }
 

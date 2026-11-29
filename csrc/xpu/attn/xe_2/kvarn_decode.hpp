@@ -817,7 +817,7 @@ struct KVarNDecodeD256G128DpasQ6PrefetchRecordCursorConfig {
             break;
           case 16:
             launch_output_hadamard_reducer<
-                KVarNReduceSplit16OutputHadamardKernel<KVWorkUnitTokens>, 128>(
+                KVarNReduceSplit16OutputHadamardKernel<KVWorkUnitTokens>, 256>(
                 queue, reduce_hadamard_params, params.kernel.shape.batch);
             break;
           case 32:
