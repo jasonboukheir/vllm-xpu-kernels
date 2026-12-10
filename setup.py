@@ -76,7 +76,8 @@ def _is_enabled(env_name: str, default: str = "ON") -> bool:
 class CMakeExtension(Extension):
 
     def __init__(self, name: str, cmake_lists_dir: str = '.', **kwa) -> None:
-        super().__init__(name, sources=[], py_limited_api=True, **kwa)
+        kwa.setdefault("py_limited_api", True)
+        super().__init__(name, sources=[], **kwa)
         self.cmake_lists_dir = os.path.abspath(cmake_lists_dir)
 
 
@@ -174,6 +175,7 @@ class cmake_build_ext(build_ext):
         _kernel_options = [
             "BUILD_SYCL_TLA_KERNELS",
             "VLLM_XPU_ENABLE_XE2",
+            "INKLING2_XE2_ENABLED",
             "BASIC_KERNELS_ENABLED",
             "FA2_KERNELS_ENABLED",
             "MOE_KERNELS_ENABLED",
@@ -583,6 +585,12 @@ if _build_custom_ops():
         ext_modules.append(CMakeExtension(name="vllm_xpu_kernels._moe_C"))
     if _is_enabled("XPU_SPECIFIC_KERNELS_ENABLED"):
         ext_modules.append(CMakeExtension(name="vllm_xpu_kernels._xpu_C"))
+    if (_is_enabled("INKLING2_XE2_ENABLED")
+            and _is_enabled("VLLM_XPU_ENABLE_XE2")
+            and _is_enabled("BUILD_SYCL_TLA_KERNELS")):
+        ext_modules.append(
+            CMakeExtension(name="vllm_xpu_kernels._inkling_nvfp4_xe2",
+                           py_limited_api=False))
     if _is_enabled("XPUMEM_ALLOCATOR_ENABLED"):
         ext_modules.append(
             CMakeExtension(name="vllm_xpu_kernels.xpumem_allocator"))
