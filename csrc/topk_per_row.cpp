@@ -3834,6 +3834,14 @@ struct MediumTopKScratch {
 
 template <bool kDecode, bool kStaged>
 struct MediumTopKKernel {
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    if constexpr (!kDecode && !kStaged) {
+      return sycl::ext::oneapi::experimental::properties{
+          sycl::ext::intel::experimental::grf_size<256>};
+    } else {
+      return sycl::ext::oneapi::experimental::properties{};
+    }
+  }
   using Scratch = MediumTopKScratch<kDecode>;
   static constexpr int kThreads = Scratch::kThreads;
   static constexpr int kItems =
