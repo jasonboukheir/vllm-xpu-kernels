@@ -673,6 +673,7 @@ if(BASIC_KERNELS_ENABLED)
       "csrc/utils/host_register.cpp"
       "csrc/utils/mem_info.cpp"
       "csrc/topk_per_row.cpp"
+      "csrc/xpu/qwen4_exp/canonical_topk.cpp"
       "csrc/ngram_embedding_kernels.cpp")
   include_directories("/usr/include")
 
