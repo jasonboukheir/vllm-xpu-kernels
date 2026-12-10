@@ -80,6 +80,7 @@ option(MHC_KERNELS_ENABLED
        "Build MHC (Manifold-Constrained Hyper-Connections) kernels" ON)
 option(XPU_SPECIFIC_KERNELS_ENABLED
        "Build XPU-specific kernels (_xpu_C extension)" ON)
+option(INKLING2_XE2_ENABLED "Build Xe2 compact attention and NVFP4 experts" ON)
 option(XPUMEM_ALLOCATOR_ENABLED "Build xpumem_allocator extension" ON)
 option(VLLM_XPU_ENABLE_ONEDNN
        "Build oneDNN-backed kernels (GEMM ops in _xpu_C extension)" ON)
@@ -773,16 +774,11 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
       "csrc/xpu/utils.cpp"
       "csrc/xpu/vmm.cpp")
   if(VLLM_XPU_ENABLE_XE2)
-    list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_exp/qsa_nvfp4_decode.cpp")
-  endif()
-  if(VLLM_XPU_ENABLE_XE2)
-    list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_exp/gdn_commit.cpp")
-  endif()
-  if(VLLM_XPU_ENABLE_XE2)
-    list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_exp/hc_xe2.cpp")
-  endif()
-  if(VLLM_XPU_ENABLE_XE2)
-    list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_exp/dflash2_attention.cpp")
+    list(APPEND VLLM_EXT_XPU_SRC
+         "csrc/xpu/qwen4_exp/qsa_nvfp4_decode.cpp"
+         "csrc/xpu/qwen4_exp/gdn_commit.cpp"
+         "csrc/xpu/qwen4_exp/hc_xe2.cpp"
+         "csrc/xpu/qwen4_exp/dflash2_attention.cpp")
   endif()
   if(MOE_KERNELS_ENABLED)
     list(APPEND VLLM_EXT_XPU_SRC
@@ -868,5 +864,32 @@ if(MOE_KERNELS_ENABLED)
     ${VLLM_XPU_INCLUDE_DIR}
     USE_SABI
     3
+    WITH_SOABI)
+endif()
+
+if(INKLING2_XE2_ENABLED AND BUILD_SYCL_TLA_KERNELS AND VLLM_XPU_ENABLE_XE2)
+  if(AOT_DEVICES)
+    # Compile the ESIMD translation unit as its own AOT image so its
+    # register-selection option leaves the other Inkling kernels unchanged.
+    set_property(SOURCE csrc/xpu/inkling2/kvarn_esimd.cpp
+      APPEND PROPERTY COMPILE_OPTIONS
+      -fno-sycl-rdc
+      -Xsycl-target-backend=spir64_gen
+      "-device ${AOT_DEVICES} -options -ze-intel-enable-auto-large-GRF-mode")
+  endif()
+  find_library(INKLING_TORCH_PYTHON torch_python REQUIRED HINTS "${TORCH_INSTALL_PREFIX}/lib")
+  define_gpu_extension_target(
+    _inkling_nvfp4_xe2
+    DESTINATION vllm_xpu_kernels
+    LANGUAGE ${VLLM_GPU_LANG}
+    SOURCES csrc/xpu/inkling2/nvfp4_xe2_ext.cpp
+            csrc/xpu/inkling2/kvarn_esimd.cpp
+            csrc/xpu/inkling2/decode_routes.cpp
+    COMPILE_FLAGS ${SYCL_TLA_KERNELS_COMPILE_FLAGS}
+    LINK_FLAGS ${VLLM_GPU_LINK_FLAGS}
+    INCLUDE_DIRECTORIES ${SYCL_TLA_INCLUDE_DIRS} ${PROJECT_SOURCE_DIR}
+                        ${PROJECT_SOURCE_DIR}/csrc/xpu/cutlass_kernels
+                        ${PROJECT_SOURCE_DIR}/csrc/xpu/attn/xe_2
+    LIBRARIES ${INKLING_TORCH_PYTHON}
     WITH_SOABI)
 endif()
