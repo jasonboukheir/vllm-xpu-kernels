@@ -4,7 +4,7 @@
 #include <dnnl.hpp>
 #include <torch/torch.h>
 
-#include "onednn_ext.h"
+#include "quantized_matmul_policy.h"
 #include "onednn_runtime.h"
 
 namespace oneDNN {
@@ -175,8 +175,10 @@ static inline void dnnl_matmul_w8a8_fp8(
   if (m1_sc.scalar_type() == at::ScalarType::Float8_e8m0fnu) {
     sc_group_size |= (1 << 30);
   }
-  auto& matmul_ext = matmul_primitive_create_and_cache(
-      jd, tt, b_type, m, n, k, lda, ldb, ldc, dev_id, f_attr, sc_group_size);
+  auto& matmul_ext = quantized_cached_primitive(f_attr, [&](auto attr) -> auto& {
+    return matmul_primitive_create_and_cache(
+        jd, tt, b_type, m, n, k, lda, ldb, ldc, dev_id, attr, sc_group_size);
+  });
 
   matmul_ext.set_attribute(
       arg_off++,
@@ -415,21 +417,23 @@ static inline void dnnl_batch_matmul_w8a8_fp8(
                     : mat2.strides()[mat2.dim() - 1];
   int64_t ldc = result.strides()[leading_dim];
 
-  auto& matmul_ext = matmul_primitive_create_and_cache(
-      jd,
-      tt,
-      b_type,
-      static_cast<int>(m),
-      static_cast<int>(n),
-      static_cast<int>(k),
-      lda,
-      ldb,
-      ldc,
-      dev_id,
-      f_attr,
-      sc_group_size,
-      1,
-      static_cast<int>(batch));
+  auto& matmul_ext = quantized_cached_primitive(f_attr, [&](auto attr) -> auto& {
+    return matmul_primitive_create_and_cache(
+        jd,
+        tt,
+        b_type,
+        static_cast<int>(m),
+        static_cast<int>(n),
+        static_cast<int>(k),
+        lda,
+        ldb,
+        ldc,
+        dev_id,
+        attr,
+        sc_group_size,
+        1,
+        static_cast<int>(batch));
+  });
   int arg_off = 0;
   matmul_ext.set_attribute(
       arg_off++,

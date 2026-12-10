@@ -5,7 +5,7 @@
 
 #include <dnnl.hpp>
 
-#include "onednn_ext.h"
+#include "quantized_matmul_policy.h"
 #include "onednn_runtime.h"
 
 namespace oneDNN {
@@ -140,8 +140,10 @@ static inline void dnnl_matmul_w8a16_fp8(
     return hash;
   };
   int sc_group_size = (group_size << 8) ^ hash_dims(m2_sc);
-  auto& matmul_ext = matmul_primitive_create_and_cache(
-      jd, tt, b_type, m, n, k, lda, ldb, ldc, dev_id, f_attr, sc_group_size);
+  auto& matmul_ext = quantized_cached_primitive(f_attr, [&](auto attr) -> auto& {
+    return matmul_primitive_create_and_cache(
+        jd, tt, b_type, m, n, k, lda, ldb, ldc, dev_id, attr, sc_group_size);
+  });
 
   matmul_ext.set_attribute(
       arg_off++,

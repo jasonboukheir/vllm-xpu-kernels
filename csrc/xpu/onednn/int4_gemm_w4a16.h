@@ -4,7 +4,7 @@
 #include <dnnl.hpp>
 #include <torch/torch.h>
 
-#include "onednn_ext.h"
+#include "quantized_matmul_policy.h"
 #include "onednn_runtime.h"
 
 namespace oneDNN {
@@ -89,20 +89,22 @@ static inline void dnnl_matmul_w4a16_int4(
   at::Device curDevice = at::Device(at::kXPU, dev_id);
   auto engine = GpuEngineManager::Instance().get_engine(curDevice);
   int64_t zp_group_size = zp.dim() == 1 ? 1 : group_size;
-  auto& matmul_ext = matmul_primitive_create_and_cache(
-      jd,
-      trans_type_t::nt,
-      b_type,
-      m,
-      n,
-      k,
-      lda,
-      ldb,
-      ldc,
-      dev_id,
-      f_attr,
-      group_size,
-      zp_group_size);
+  auto& matmul_ext = quantized_cached_primitive(f_attr, [&](auto attr) -> auto& {
+    return matmul_primitive_create_and_cache(
+          jd,
+          trans_type_t::nt,
+          b_type,
+          m,
+          n,
+          k,
+          lda,
+          ldb,
+          ldc,
+          dev_id,
+          attr,
+          group_size,
+          zp_group_size);
+  });
 
   int arg_off = 0;
   // set scale and zero point for matmul args
