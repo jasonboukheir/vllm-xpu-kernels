@@ -385,6 +385,7 @@ class XeFMHAFwdSplitKVKernel {
         constexpr int tile_n = get<1>(TileShapeQK{});
         constexpr int kMinBlocksForSplit = (tile_n <= 64) ? 32 : 128;
         is_single_split =
+            !CollectiveMainloop::InitializeSplitScratchSentinels &&
             (seq_num_kv_splits > 1) && (windowed_k_blocks < kMinBlocksForSplit);
 
         if (is_single_split) {
@@ -401,6 +402,27 @@ class XeFMHAFwdSplitKVKernel {
         }
       }
 
+      // The fixed KVarN split grid is sized for the longest request. Only
+      // empty workgroups publish the sentinel; the epilogue owns every
+      // nonempty split's LSE (including Q rows in the second subgroup).
+      if constexpr (CollectiveMainloop::InitializeSplitScratchSentinels) {
+        if (num_kv_splits > 1 && (num_effective_kv_blocks <= 0 ||
+                                  kv_split_offset * get<1>(TileShapeQK{}) >=
+                                      params.mainloop.seq_lens[idx_b])) {
+          constexpr int q_tile_rows = cute::size<0>(TileShapeO{});
+          int const q_row = blk_q * q_tile_rows + thr_id;
+          if (q_row < head_group_q) {
+            int const query_head = head * head_group_q + q_row;
+            int const batch = is_var_len ? 0 : idx_b;
+            int const index =
+                (batch * s.num_heads_q + query_head) * num_kv_splits +
+                idx_kv_split;
+            p.softmax_lse_accum[offset_softmax_lse_accum + index] =
+                cutlass::platform::numeric_limits<ElementLSE>::lowest();
+          }
+          continue;
+        }
+      }
       if (num_effective_kv_blocks <= 0) {
         continue;
       }
@@ -742,6 +764,7 @@ class ReduceSplitK {
         constexpr int tile_n = get<1>(typename FMHAKernel_::TileShapeQK{});
         constexpr int kMinBlocksForSplit = (tile_n <= 64) ? 32 : 128;
         bool is_single_split =
+            !FMHAKernel_::CollectiveMainloop::InitializeSplitScratchSentinels &&
             (seq_num_kv_splits > 1) && (windowed_k_blocks < kMinBlocksForSplit);
         effective_splits = is_single_split ? 1 : seq_num_kv_splits;
       }
@@ -865,6 +888,10 @@ class ReduceSplitK {
             break;
           }
           ElementLSE weight = shared_storage.softmax_lse_slm_array[i];
+          if constexpr (FMHAKernel_::CollectiveMainloop::InitializeSplitScratchSentinels) {
+            // Empty per-row splits intentionally leave the partial uninitialized.
+            if (weight == ElementLSE(0)) continue;
+          }
 
           ElementLSE o_accum_val = static_cast<ElementLSE>(
               Oaccum(seq_idx, idx, i * num_heads_q + head_q, l_coord));
