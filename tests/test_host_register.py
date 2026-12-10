@@ -87,3 +87,63 @@ def test_host_register_rejects_empty(device: str) -> None:
     assert not ops.xpu_host_register(0, 4096)
     assert not ops.xpu_host_register(buf.data_ptr(), 0)
     assert not ops.xpu_host_unregister(0)
+
+
+def test_registered_mmap_range_lifetime_and_overlaps():
+    """Check owners, overlapping ranges, mixed destinations and retirement."""
+    page = mmap.PAGESIZE
+    with mmap.mmap(-1, 6 * page) as arena:
+        host = torch.frombuffer(arena, dtype=torch.uint8)
+        base = host.data_ptr()
+        start = base + page
+        device = torch.zeros(3 * page, dtype=torch.uint8, device="xpu")
+        cpu = torch.full((2 * page,), 31, dtype=torch.uint8)
+        ptrs = lambda addresses: torch.tensor(addresses, dtype=torch.uint64)
+        sizes = ptrs([page, page])
+        packet = torch.ops._C_cache_ops.swap_blocks_batch
+        assert ops.xpu_host_register(start, 2 * page)
+        assert ops.xpu_host_register(start, 2 * page)
+        # Neither a partially overlapping nor a contained registration can
+        # be released independently using the backend's base-only interface.
+        assert not ops.xpu_host_register(start + page, 2 * page)
+        assert not ops.xpu_host_register(start, page)
+        try:
+            host.fill_(41)
+            # The second source starts inside but extends beyond the prepared
+            # range. It must be snapshotted even with immutable_src.
+            partial = start + 2 * page - page // 2
+            packet.immutable_src(
+                ptrs([start, partial]),
+                ptrs([device.data_ptr(), device.data_ptr() + page]), sizes,
+            )
+            host[2 * page + page // 2 : 3 * page + page // 2].fill_(93)
+            torch.xpu.synchronize()
+            torch.testing.assert_close(
+                device[:2 * page].cpu(), torch.full_like(cpu, 41)
+            )
+            # The default operation snapshots even a fully registered source.
+            packet(ptrs([start]), ptrs([device.data_ptr()]), ptrs([page]))
+            host[page:2 * page].fill_(107)
+            torch.xpu.synchronize()
+            assert bool((device[:page] == 41).all())
+            device.fill_(83)
+            packet(ptrs([device.data_ptr(), device.data_ptr()+page]),
+                   ptrs([start, cpu.data_ptr()]), sizes)
+            # A pageable destination must be CPU-visible at return even if
+            # the batch's first destination belongs to a registered arena.
+            assert bool((cpu[:page] == 83).all())
+            assert ops.xpu_host_unregister(start)
+            assert bool((host[page:2 * page] == 83).all())
+            stream = torch.xpu.Stream()
+            with torch.xpu.stream(stream):
+                device.fill_(19)
+                packet(ptrs([device.data_ptr()]), ptrs([start]), ptrs([page]))
+            # Final unregister must wait for this actual non-default stream.
+            assert ops.xpu_host_unregister(start)
+            assert bool((host[page:2 * page] == 19).all())
+            assert not ops.xpu_host_unregister(start)
+        finally:
+            # Also restore any still-outstanding references after an assertion.
+            while ops.xpu_host_unregister(start):
+                pass
+            del host

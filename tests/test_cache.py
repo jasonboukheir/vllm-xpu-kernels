@@ -1422,6 +1422,31 @@ def test_swap_blocks_batch_h2d_mutation_race(device: str) -> None:
         )
 
 
+@pytest.mark.parametrize("immutable_src", [False, True])
+def test_swap_blocks_batch_mixed_host_sources(immutable_src):
+    pinned = torch.arange(64, dtype=torch.uint8).pin_memory()
+    pageable = torch.arange(64, 128, dtype=torch.uint8)
+    dst = torch.full((136,), 0xA5, dtype=torch.uint8, device="xpu")
+    expected = dst.cpu()
+    expected[4:68] = pinned
+    expected[68:132] = pageable
+    srcs = torch.tensor(
+        [pinned.data_ptr(), 0, pageable.data_ptr()], dtype=torch.uint64
+    )
+    dsts = torch.tensor(
+        [dst.data_ptr() + 4, 0, dst.data_ptr() + 68], dtype=torch.uint64
+    )
+    sizes = torch.tensor([64, 0, 64], dtype=torch.uint64)
+    packet = torch.ops._C_cache_ops.swap_blocks_batch
+    op = packet.immutable_src if immutable_src else packet.default
+    op(srcs, dsts, sizes)
+    pageable.zero_()
+    if not immutable_src:
+        pinned.zero_()
+    torch.xpu.synchronize()
+    torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(torch.xpu.device_count() < 2,
                     reason="device-inference bug only manifests on a "
                     "non-zero XPU device (needs >= 2 devices)")
