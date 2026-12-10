@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include "ops.h"
 #include "utils.h"
 #include "utils/mem_cpy.h"
+#include "utils/registered_host.h"
 
 namespace vllm {
 namespace xpu {
@@ -183,14 +185,15 @@ void xpuAsyncMemcpyBatch(
     const uint64_t* src_ptrs,
     const uint64_t* dst_ptrs,
     const uint64_t* sizes,
-    int64_t n) {
+    int64_t n,
+    bool immutable_src) {
   if (n == 0) return;
 
   // Scan the first non-zero entry to determine copy direction.
   // Also capture the device-side pointer so we can infer which XPU to use.
   const void* device_probe = nullptr;
-  bool needs_staging = false;
-  bool dst_is_pageable = false;  // D2H to pageable host -> sync copy
+  bool host_to_device = false;
+  bool device_to_device = false;
   for (int64_t i = 0; i < n; i++) {
     if (sizes[i] == 0) continue;
     const void* first_src = reinterpret_cast<const void*>(src_ptrs[i]);
@@ -208,11 +211,10 @@ void xpuAsyncMemcpyBatch(
         (src_type == sycl::usm::alloc::host ||
          src_type == sycl::usm::alloc::unknown);
     bool dst_is_device = (dst_type == sycl::usm::alloc::device);
-    needs_staging = src_is_host && dst_is_device;
-    // D2H to pageable host requires synchronous copy to avoid corruption.
-    dst_is_pageable = !dst_is_device && (dst_type == sycl::usm::alloc::unknown);
+    host_to_device = src_is_host && dst_is_device;
+    device_to_device = !src_is_host && dst_is_device;
     // Device-side pointer: dst for H2D, src for D2H or D2D.
-    device_probe = needs_staging ? first_dst : first_src;
+    device_probe = host_to_device ? first_dst : first_src;
     break;
   }
 
@@ -225,57 +227,76 @@ void xpuAsyncMemcpyBatch(
 
   auto& queue = vllm::xpu::vllmGetQueue();
 
-  // Compute total bytes needed for the H2D staging buffer.
-  uint64_t total_bytes = 0;
-  for (int64_t i = 0; i < n; i++) {
-    total_bytes += sizes[i];
-  }
-
-  if (needs_staging) {
-    // H2D: allocate one contiguous pinned staging buffer, snapshot all source
-    // blocks, then submit all async DMAs.  This avoids N separate allocator
-    // round-trips and protects against caller mutation after return.
-    auto staging = at::getHostAllocator(at::kXPU)->allocate(
-        static_cast<size_t>(total_bytes));
-    char* staging_ptr = static_cast<char*>(staging.get());
-    TORCH_CHECK(staging_ptr, "Failed to allocate pinned staging buffer");
-
-    // Phase 1: snapshot all source blocks into staging (pure CPU work).
-    size_t staging_offset = 0;
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
-      if (sz == 0) continue;
-      std::memcpy(
-          staging_ptr + staging_offset,
-          reinterpret_cast<const void*>(src_ptrs[i]),
-          sz);
-      staging_offset += sz;
+  RegisteredHostCopies registered(
+      queue, !device_to_device && (immutable_src || !host_to_device));
+  if (host_to_device) {
+    // The public default permits immediate mutation of every host source.
+    // Only callers holding immutable pinned ranges through DMA completion
+    // may bypass the snapshot, and batches can mix host allocation types.
+    const auto ctx = queue.get_context();
+    struct Source {
+      RegisteredHostAllocation* prepared = nullptr;
+      bool snapshot = false;
+    };
+    std::vector<Source> sources(n);
+    size_t staging_bytes = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      if (sizes[i] == 0) continue;
+      auto src = reinterpret_cast<const void*>(src_ptrs[i]);
+      const auto range = registered.lookup(src, sizes[i]);
+      auto& source = sources[i];
+      source.prepared = range.allocation;
+      // prepare_for_device_copy may leave get_pointer_type() == unknown.
+      // Only a fully covered registration or a native USM host allocation
+      // can bypass the caller's immutable-source fallback.
+      source.snapshot =
+          !immutable_src ||
+          (!source.prepared &&
+           (range.overlaps_registration ||
+            sycl::get_pointer_type(src, ctx) != sycl::usm::alloc::host));
+      if (source.snapshot) {
+        TORCH_CHECK(
+            sizes[i] <= std::numeric_limits<size_t>::max() - staging_bytes,
+            "XPU staging size overflow");
+        staging_bytes += sizes[i];
+      }
     }
-
-    // Phase 2: submit async DMA from staging to device in a tight loop,
-    // maximising PCIe/copy-engine throughput without interleaved CPU work.
-    staging_offset = 0;
-    for (int64_t i = 0; i < n; i++) {
-      size_t sz = static_cast<size_t>(sizes[i]);
-      if (sz == 0) continue;
-      queue.memcpy(
-          reinterpret_cast<void*>(dst_ptrs[i]),
-          staging_ptr + staging_offset,
-          sz);
-      staging_offset += sz;
+    at::DataPtr staging;
+    auto* allocator = at::getHostAllocator(at::kXPU);
+    if (staging_bytes) {
+      staging = allocator->allocate(staging_bytes);
+      // The allocator inserts the trailing event when staging is released.
+      // Register the stream before enqueue so a partial submit is covered.
+      TORCH_CHECK(
+          allocator->record_event(
+              staging.get(),
+              staging.get_context(),
+              at::xpu::getCurrentXPUStream(dev)),
+          "Failed to register the XPU staging buffer on its copy stream");
     }
-
-    // Keep the staging buffer alive until all submitted DMAs complete.
-    if (staging.get_context() != nullptr) {
-      at::getHostAllocator(at::kXPU)->record_event(
-          staging_ptr,
-          const_cast<void*>(staging.get_context()),
-          at::xpu::getCurrentXPUStream());
+    auto* base = static_cast<char*>(staging.get());
+    size_t offset = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      const size_t bytes = sizes[i];
+      if (!bytes) continue;
+      auto src = reinterpret_cast<const void*>(src_ptrs[i]);
+      auto dst = reinterpret_cast<void*>(dst_ptrs[i]);
+      if (sources[i].prepared) {
+        registered.copy(*sources[i].prepared, dst, src, bytes);
+        continue;
+      }
+      if (sources[i].snapshot) {
+        std::memcpy(base + offset, src, bytes);
+        src = base + offset;
+        offset += bytes;
+      }
+      queue.memcpy(dst, src, bytes);
     }
   } else {
-    // D2H or D2D: dst_is_pageable was probed once from the first non-zero
-    // entry (all entries share the same direction and memory class).
-    // Pageable D2H is unsafe with async DMA; fall back to sync copy.
+    // Page classes can differ inside a D2H batch. The registered arena is
+    // held through its event, while an ordinary pageable destination must
+    // be readable by the caller as soon as the operator returns.
+    const auto ctx = queue.get_context();
     for (int64_t i = 0; i < n; i++) {
       size_t sz = static_cast<size_t>(sizes[i]);
       if (sz == 0) continue;
@@ -283,10 +304,17 @@ void xpuAsyncMemcpyBatch(
       const void* src = reinterpret_cast<const void*>(src_ptrs[i]);
       void* dst = reinterpret_cast<void*>(dst_ptrs[i]);
 
-      if (dst_is_pageable) {
-        queue.memcpy(dst, src, sz).wait();
-      } else {
+      const auto range =
+          device_to_device ? HostCopyRange{} : registered.lookup(dst, sz);
+      if (range.allocation) {
+        registered.copy(*range.allocation, dst, src, sz);
+      } else if (
+          device_to_device ||
+          (!range.overlaps_registration &&
+           sycl::get_pointer_type(dst, ctx) == sycl::usm::alloc::host)) {
         queue.memcpy(dst, src, sz);
+      } else {
+        queue.memcpy(dst, src, sz).wait();
       }
     }
   }

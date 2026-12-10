@@ -42,18 +42,22 @@ void xpuAsyncMemcpy(
  *
  * For H2D: snapshots all source blocks through a single contiguous pinned
  *   staging buffer so the caller may safely mutate host memory immediately.
+ *   With immutable_src, USM host sources are copied directly. Their owner
+ *   must keep the memory alive and unmodified until stream completion.
  * For D2H / D2D: direct async DMA without staging.
  *
  * @param src_ptrs   Array of N raw source addresses
  * @param dst_ptrs   Array of N raw destination addresses
  * @param sizes      Array of N byte counts
  * @param n          Number of entries
+ * @param immutable_src  Caller guarantees pinned source lifetime and contents
  */
 void xpuAsyncMemcpyBatch(
     const uint64_t* src_ptrs,
     const uint64_t* dst_ptrs,
     const uint64_t* sizes,
-    int64_t n);
+    int64_t n,
+    bool immutable_src);
 
 }  // namespace xpu
 }  // namespace vllm
