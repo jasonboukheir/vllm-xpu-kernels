@@ -388,7 +388,8 @@ void gdn_attention(
     const int64_t tp_size,
     const bool reorder_input,
     const std::optional<torch::Tensor>& checkpoint_offsets,
-    const std::optional<torch::Tensor>& checkpoint_state_indices);
+    const std::optional<torch::Tensor>& checkpoint_state_indices,
+    const bool split_mixed_non_spec);
 #endif
 
 bool is_bmg_g21(int64_t device_index);

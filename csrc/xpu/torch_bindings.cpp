@@ -307,7 +307,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "Tensor? spec_token_indx, Tensor? spec_state_indices_tensor, Tensor? "
       "num_accepted_tokens, int num_actual_tokens, int "
       "tp_size, bool reorder_input, "
-      "Tensor? checkpoint_offsets=None, Tensor? checkpoint_state_indices=None) "
+      "Tensor? checkpoint_offsets=None, Tensor? checkpoint_state_indices=None, "
+      "bool split_mixed_non_spec=False) "
       "-> ()");
   xpu_ops.impl("gdn_attention", torch::kXPU, &gdn_attention);
 #endif
