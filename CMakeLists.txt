@@ -775,6 +775,9 @@ if(XPU_SPECIFIC_KERNELS_ENABLED)
   if(VLLM_XPU_ENABLE_XE2)
     list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_exp/qsa_nvfp4_decode.cpp")
   endif()
+  if(VLLM_XPU_ENABLE_XE2)
+    list(APPEND VLLM_EXT_XPU_SRC "csrc/xpu/qwen4_exp/gdn_commit.cpp")
+  endif()
   if(MOE_KERNELS_ENABLED)
     list(APPEND VLLM_EXT_XPU_SRC
          "csrc/xpu/grouped_gemm/grouped_gemm_interface.cpp"
